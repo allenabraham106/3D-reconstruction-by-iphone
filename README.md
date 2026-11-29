@@ -213,6 +213,30 @@ python bench/benchmark.py run --label gpu-vipe --pipeline gpu --data ~/bench_dat
 python bench/benchmark.py compare cpu-baseline gpu-vipe
 ```
 
+## Hybrid: SfM poses + ViPE depth (`gpu/hybrid.py`)
+
+The benchmark showed each pipeline is good at one thing. CPU SfM poses are accurate (0.09 % on the room scene), but stereo keeps only 15-36 % of each frame's pixels as depth. ViPE keeps ~99 % of pixels with metric depth, but its poses drift on long walks (4.4 m camera-height spread on IMG_6077) and fail on photo sets (35 % position error on the room). The hybrid takes the CPU keyframe poses and fuses ViPE's depth from them:
+
+1. Each CPU keyframe is paired with the same moment in ViPE's output (by time, from `frame_times.json`, refined by image similarity).
+2. ViPE's depth for that frame is scaled to the SfM points the frame sees (robust median). That also corrects ViPE's frame-to-frame scale wobble (~8-12 %).
+3. ViPE's overall scale sets the metres, so there is no phone-height guess.
+4. A multi-view agreement filter keeps only depth that neighbouring frames confirm (1.5 %). ViPE depth is soft at object edges, and without the filter, counters and door frames smear into walkways as false obstacles.
+
+```bash
+python gpu/hybrid.py out/IMG_6077 out_vipe/default/vipe IMG_6077 out_hybrid/IMG_6077
+```
+
+| IMG_6077 (apartment, the walk ViPE bent) | CPU | ViPE | hybrid |
+|---|---|---|---|
+| Camera height spread (map bend) | 0.41 m | 4.40 m | 0.41 m |
+| Floor cells seen (5 cm) | 6,690 | 4,660 | **8,786** |
+| Obstacle cells | **6,672** | 14,276 | 10,241 |
+| Floor spread | **31 mm** | 49 mm | 43 mm |
+
+On the office (IMG_6075) the hybrid sees 4x the CPU's floor (2,896 vs 712 cells), with closed walls all round. The hybrid still has more false obstacles and a rougher floor than the CPU's stereo. Tried and measured, then left off by default: a per-frame tilt correction (fits the SfM points better but extrapolates badly onto the floor), CPU stereo depth where it exists with ViPE filling the rest (the two disagree by a few cm and fuse into double surfaces), and a looser 3 % agreement filter. `bench/results/hybrid/` has all six scans; those were run with the earlier edge-only filter.
+
+**Which scale is right?** On these videos ViPE puts the phone 1.7-1.9 m above the floor; the CPU pipeline assumes 1.4 m. Things with standard sizes decide it. Kitchen counters (standard 0.91 m) come out at 0.77 m with the 1.4 m guess and 0.93-0.99 m with ViPE's scale. Office desks (standard 0.72-0.76 m) come out at 0.77 m, and the ceiling at ~2.6 m. So ViPE's scale is within ~5 %, and the 1.4 m guess is ~15 % low for how these videos were filmed (`--phone-height 1.65` fits them better).
+
 ## Robot: ROS 2 / nav2 (`ros2/pioneer_map`)
 
 ```bash
@@ -269,6 +293,17 @@ HTTP API (for other clients): `GET /status`, `GET /camera/stream`, `GET /camera/
 
 Tested (`python tests/test_robot_link.py`, also in CI): views that were never keyframes, taken with a different camera, localize to **≤ 5 cm and ≤ 2°**, about 0.2 s each on a laptop CPU. Images from elsewhere are rejected with a reason. Through the full `robot_map.py` frame (synthetic 48-frame app capture), 4 new views landed within 0.5–4.4 cm, with correct height above the floor. Not yet tested on the real robot or with the D455. Localization needs texture: blank walls give too few landmarks, just as they do for SfM.
 
+**When the lighting changed since the scan** (`tools/reloc_lighting_test.py`): the map is the daytime apartment walk (IMG_6077, ViPE depth on the SfM keyframes), and the queries are frames from other walks, with ground truth from the three-walk merge. Matching SIFT against the whole map, as `localize.py` does today, finds only 27 % of the dim evening frames. [MERLoc](https://arxiv.org/abs/2611.34932)'s classical backend fixes this. It retrieves the 4 references closest to a pose prior (the robot's last estimate or odometry), best view alignment first, and matches ALIKED features with LightGlue, all on CPU:
+
+| within 25 cm / 10 deg | evening walk, prior +-0.3 m / 10 deg | evening walk, prior +-1 m / 30 deg | bright walk |
+|---|---|---|---|
+| SIFT vs whole map (today) | 27 % | 27 % | 72 % |
+| pose retrieval + SIFT | 35 % | 21 % | 73 % |
+| appearance retrieval + ALIKED / LightGlue | 38 % | 38 % | 50 % |
+| **pose retrieval + ALIKED / LightGlue** | **88 %** | **73 %** | **91 %** |
+
+Hits are 3-5 cm off, at ~0.5 s per frame on a laptop CPU. Neither half alone does it: it takes both the pose prior and the learned features. Still to do: move this into `robot_link/localize.py`; make the first fix (no prior yet) work in the dark, where appearance retrieval reaches only 38 % (start from a known spot such as the dock, or use a stronger image search); and render references from the scan's splat at the robot's camera height, as MERLoc does, instead of using the phone's keyframes.
+
 <br clear="right">
 
 ## Bring your own humanoid
@@ -303,12 +338,12 @@ Tested with a different made-up humanoid (`tests/test_robot_link.py::test_bring_
 
 ## Known limitations / next steps
 
-- **Video-only scale** comes from an assumed phone height (on the test clip it came out 4 % off). Use the app (ARKit) for real metres: 0.05 % off even without LiDAR.
+- **Video-only scale** comes from an assumed phone height (on the test clip it came out 4 % off, but ~15 % on the iPhone scans here; see [Hybrid](#hybrid-sfm-poses--vipe-depth-gpuhybridpy)). ViPE's metric depth (GPU) is within ~5 %. Use the app (ARKit) for real metres: 0.05 % off even without LiDAR.
 - **Glass walls and windows** show up as floating fragments (stereo sees through them or matches reflections), and the robot map has no wall there. Real depth sensors share this problem.
 - **Dark areas and plain walls** still leave holes; walking slowly with the lights on helps most. In the apartment, the dark corner kept 5x less depth than the bright rooms.
-- **Speed:** about 1-1.5 h per 1-2 min of video on 4 CPU cores. Plane-sweep frames now run in parallel (2.3x, identical depth), so dense stereo takes ~22 min and TSDF ~20 min. `fusion="tsdf_fast"` (7 min fusion) is available for previews but leaves more floaters. A GPU would make this minutes.
+- **Speed:** about 1-1.5 h per 1-2 min of video on 4 CPU cores. Plane-sweep frames now run in parallel (2.3x, identical depth), so dense stereo takes ~22 min and TSDF ~20 min. `fusion="tsdf_fast"` (7 min fusion) is available for previews but leaves more floaters. On a GPU (RTX 5070 Ti), ViPE takes 4-8 min per scan and TSDF fusion is 32x faster (`gpu/tsdf_gpu.py`).
 - **Tried and parked** (measured, opt-in, off by default): a dark-frame mode (3.6x depth in the dark corner alone, but no gain on the full map) and glass-wall detection (finds the right side of the office's glass wall, but places it ~1 m too far out).
-- **Textureless surfaces** (plain walls, glossy floors) still get sparse stereo coverage. LiDAR fixes this on Pro phones. A learned monocular-depth prior (as ViPE uses) would help without LiDAR; it was left out because this environment couldn't fetch model weights safely.
+- **Textureless surfaces** (plain walls, glossy floors) still get sparse stereo coverage on the CPU path. LiDAR fixes this on Pro phones. Without LiDAR, ViPE's learned depth (GPU) covers them, and the [hybrid](#hybrid-sfm-poses--vipe-depth-gpuhybridpy) keeps the SfM poses while using it.
 - Speed: bundle adjustment now runs less often (when the model grows 1.4× instead of 1.1×), which cut SfM time 7–15 % with identical accuracy on the room and kitchen. Tried and rejected: the global (GLOMAP-style) mapper was no faster on these scenes and got the room badly wrong; 4096 instead of 8192 SIFT features gave no consistent gain.
 - Large multi-room floors: SfM time grows with frame count. Next steps are vocabulary-tree loop closure and `pose_only_long`-style windowed processing.
 - GPU path: on an NVIDIA machine, NVIDIA's ViPE (`pip install nvidia-vipe`) can replace `sfm.py` + `mvs.py`, and nvblox can do real-time TSDF/ESDF mapping on the robot itself. `gpu/` has the one-command ViPE run plus a Gaussian-splat step for photoreal fly-throughs (see [gpu/README.md](gpu/README.md)).
