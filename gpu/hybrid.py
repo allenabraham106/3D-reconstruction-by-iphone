@@ -135,10 +135,10 @@ def main():
                          "or scale + a linear tilt across the image. Tilt fits the points better "
                          "(3.2 vs 3.8 %% on IMG_6077) but the points sit on walls / furniture, so it "
                          "extrapolates badly onto the floor: floor seen fell 6,753 -> 3,764 cells")
-    ap.add_argument("--stereo", choices=["prefer", "off"], default="prefer",
-                    help="prefer: where the CPU run's stereo kept a pixel (dense/depth_cache), use that "
-                         "depth (precise: 31 mm floor spread vs ~50 for ViPE) and ViPE only for the "
-                         "rest; off: ViPE depth everywhere")
+    ap.add_argument("--stereo", choices=["off", "prefer"], default="off",
+                    help="off (default): ViPE depth everywhere. prefer: CPU stereo depth where it exists "
+                         "(dense/depth_cache), ViPE for the rest. Flatter floor, but the two disagree "
+                         "by a few cm and fuse into double surfaces: obstacles 14k -> 19k on IMG_6077")
     ap.add_argument("--filter", choices=["none", "edge", "consistent"], default="consistent",
                     help="edge: drop depth edges (flying pixels); consistent: also multi-view "
                          "agreement (gpu/depth_filter.py, needs torch)")
