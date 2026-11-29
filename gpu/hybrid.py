@@ -73,31 +73,49 @@ def pair_frames(cpu_names, cpu_imgs, times, vipe_thumbs, vipe_fps, window=2):
     return {n: k for n, (k, sc) in pairs.items() if sc <= lim}
 
 
-def frame_scale(im, rec, D, min_pts=30):
-    """Scale taking ViPE metres to SfM units for one frame: robust median of
-    z_sfm / z_vipe over the SfM points this frame sees. Also returns their log spread."""
+def frame_correction(im, rec, D, min_pts=30, tilt=True, max_tilt=0.3):
+    """Per-frame correction taking ViPE metres to SfM units, from the SfM points this frame
+    sees: log(z_sfm / z_vipe) = a + b*(u - .5) + c*(v - .5) (u, v in 0..1 across the image).
+    ViPE's depth error is not just a scale: it tilts across the image by ~10 % on the
+    apartment walks, which a single scale can't fix (the floor comes out raised). The tilt
+    is fitted robustly, capped, and only kept if it actually fits the points better.
+    Returns (scale exp(a), (b, c), residual log spread, number of points)."""
     T = im.cam_from_world() if callable(im.cam_from_world) else im.cam_from_world
     R, t = T.rotation.matrix(), T.translation
     cam = rec.cameras[im.camera_id]
     sx, sy = D.shape[1] / cam.width, D.shape[0] / cam.height
-    zs, zv = [], []
+    U, V, L = [], [], []
     for p in im.points2D:
         if not p.has_point3D():
             continue
-        X = rec.points3D[p.point3D_id].xyz
-        z = (R @ X + t)[2]
+        z = (R @ rec.points3D[p.point3D_id].xyz + t)[2]
         u, v = int(p.xy[0] * sx), int(p.xy[1] * sy)
         if z <= 0 or not (0 <= u < D.shape[1] and 0 <= v < D.shape[0]):
             continue
         d = D[v, u]
         if np.isfinite(d) and d > 0.05:
-            zs.append(z)
-            zv.append(d)
-    if len(zs) < min_pts:
-        return None, None, len(zs)
-    r = np.log(np.array(zs) / np.array(zv))
-    med = np.median(r)
-    return float(np.exp(med)), float(np.median(np.abs(r - med))), len(zs)
+            U.append(u / D.shape[1] - 0.5)
+            V.append(v / D.shape[0] - 0.5)
+            L.append(np.log(z / d))
+    if len(L) < min_pts:
+        return None, (0.0, 0.0), None, len(L)
+    U, V, L = map(np.asarray, (U, V, L))
+    a = np.median(L)
+    mad0 = float(np.median(np.abs(L - a)))
+    if not tilt or len(L) < 3 * min_pts or min(np.ptp(U), np.ptp(V)) < 0.3:
+        return float(np.exp(a)), (0.0, 0.0), mad0, len(L)  # too few / too clustered to fit a tilt
+    A = np.c_[np.ones_like(U), U, V]
+    keep = np.ones(len(L), bool)
+    for _ in range(3):  # trimmed least squares
+        c = np.linalg.lstsq(A[keep], L[keep], rcond=None)[0]
+        r = L - A @ c
+        keep = np.abs(r - np.median(r[keep])) < 3 * 1.4826 * max(np.median(np.abs(r[keep] - np.median(r[keep]))), 1e-3)
+    b_, c_ = np.clip(c[1:], -max_tilt, max_tilt)
+    a_ = np.median(L - b_ * U - c_ * V)
+    mad1 = float(np.median(np.abs(L - a_ - b_ * U - c_ * V)))
+    if mad1 > 0.9 * mad0:  # the tilt doesn't really help: plain scale
+        return float(np.exp(a)), (0.0, 0.0), mad0, len(L)
+    return float(np.exp(a_)), (float(b_), float(c_)), mad1, len(L)
 
 
 def main():
@@ -112,9 +130,22 @@ def main():
     ap.add_argument("--max-depth", type=float, default=6.0, help="ignore ViPE depth beyond this (m)")
     ap.add_argument("--max-spread", type=float, default=0.15,
                     help="skip frames whose SfM-vs-ViPE depth ratios spread more than this (log MAD)")
-    ap.add_argument("--filter", choices=["none", "edge", "consistent"], default="edge",
+    ap.add_argument("--correction", choices=["scale", "tilt"], default="scale",
+                    help="per-frame fit of ViPE depth to the SfM points: scale only (default), "
+                         "or scale + a linear tilt across the image. Tilt fits the points better "
+                         "(3.2 vs 3.8 %% on IMG_6077) but the points sit on walls / furniture, so it "
+                         "extrapolates badly onto the floor: floor seen fell 6,753 -> 3,764 cells")
+    ap.add_argument("--stereo", choices=["prefer", "off"], default="prefer",
+                    help="prefer: where the CPU run's stereo kept a pixel (dense/depth_cache), use that "
+                         "depth (precise: 31 mm floor spread vs ~50 for ViPE) and ViPE only for the "
+                         "rest; off: ViPE depth everywhere")
+    ap.add_argument("--filter", choices=["none", "edge", "consistent"], default="consistent",
                     help="edge: drop depth edges (flying pixels); consistent: also multi-view "
                          "agreement (gpu/depth_filter.py, needs torch)")
+    ap.add_argument("--consistency-tol", type=float, default=0.015,
+                    help="--filter consistent: depth agreement needed between frames (relative). "
+                         "On IMG_6077 1.5 %% kept 16 %% of pixels but gave the best robot map (8,786 "
+                         "floor cells vs 6,690 CPU, 6,753 edge-only); 3 %% kept 37 %% but fell to 5,264")
     ap.add_argument("--tsdf", choices=["auto", "gpu", "cpu"], default="auto")
     a = ap.parse_args()
 
@@ -147,7 +178,7 @@ def main():
 
     zf = zipfile.ZipFile(a.vipe_dir / "depth" / f"{a.name}.zip")
     zmap = {int(Path(n).stem): n for n in zf.namelist()}
-    views, scales, spreads, skipped = [], [], [], 0
+    views, scales, spreads, skipped, n_tilted = [], [], [], 0, 0
     for n in names:
         if n not in pairs or pairs[n] not in zmap:
             skipped += 1
@@ -157,7 +188,7 @@ def main():
         h, w = img.shape[:2]
         if D.shape != (h, w):  # same video frame, maybe another size: same pixels after resize
             D = cv2.resize(D, (w, h), interpolation=cv2.INTER_NEAREST)
-        s, spread, npts = frame_scale(im, rec, D)
+        s, tilt, spread, npts = frame_correction(im, rec, D, tilt=a.correction == "tilt")
         if s is None or spread > a.max_spread:
             skipped += 1
             continue
@@ -167,6 +198,11 @@ def main():
                       [0, f * h / cam.height, cy * h / cam.height], [0, 0, 1.0]])
         T = im.cam_from_world() if callable(im.cam_from_world) else im.cam_from_world
         R, t = T.rotation.matrix(), np.asarray(T.translation)
+        if tilt != (0.0, 0.0):  # apply the fitted tilt as a smooth per-pixel factor (s stays global)
+            uu = np.arange(w, dtype=np.float32) / w - 0.5
+            vv = np.arange(h, dtype=np.float32) / h - 0.5
+            D = D * np.exp(tilt[0] * uu[None, :] + tilt[1] * vv[:, None]).astype(np.float32)
+            n_tilted += 1
         views.append(SimpleNamespace(name=n, K=K, R=R, t=t, C=-R.T @ t, img=img, h=h, w=w,
                                      depth_vipe=D, s=s))
         scales.append(s)
@@ -178,11 +214,12 @@ def main():
     log(f"[hybrid] {len(views)} frames fused, {skipped} skipped; ViPE->SfM scale median "
         f"{np.median(scales):.4f} (frame-to-frame spread {np.std(np.log(scales))*100:.1f} %), "
         f"depth agreement with SfM points: median {np.median(spreads)*100:.1f} % (log MAD); "
-        f"1 SfM unit = {m_per_unit:.3f} m")
+        f"1 SfM unit = {m_per_unit:.3f} m; tilt corrected in {n_tilted} frames")
 
     # everything in metres: SfM poses scaled by ViPE's metric scale, ViPE depth re-scaled per
     # frame to agree with the SfM geometry
-    masks = []
+    masks, stereo_share = [], []
+    cache = run / "dense" / "depth_cache"
     for v in views:
         v.C = v.C * m_per_unit
         v.t = -v.R @ v.C
@@ -190,12 +227,25 @@ def main():
         m = reliable_mask(v.depth) & (v.depth > 0.1) & (v.depth < a.max_depth)
         if a.filter in ("edge", "consistent"):
             m &= edge_mask(v.depth)
+        f = cache / (v.name + ".npy")
+        if a.stereo == "prefer" and f.exists():
+            Ds = np.load(f).astype(np.float32)
+            if Ds.shape != v.depth.shape:
+                Ds = cv2.resize(Ds, (v.w, v.h), interpolation=cv2.INTER_NEAREST)
+            st = Ds > 0  # trusted multi-view stereo depth: already in SfM units
+            v.depth = np.where(st, Ds * m_per_unit, v.depth).astype(np.float32)
+            m = m | (st & (v.depth < a.max_depth))
+            stereo_share.append(float(st.mean()))
         masks.append(m)
         del v.depth_vipe
+    if stereo_share:
+        log(f"[hybrid] stereo depth used where available: median {np.median(stereo_share)*100:.0f}% of "
+            f"pixels per frame, ViPE fills the rest")
     if a.filter == "consistent":
         from depth_filter import consistency_masks
         import torch
-        masks = consistency_masks(views, masks, device="cuda" if torch.cuda.is_available() else "cpu", log=log)
+        masks = consistency_masks(views, masks, rel_tol=a.consistency_tol,
+                                  device="cuda" if torch.cuda.is_available() else "cpu", log=log)
     kept = float(np.median([m.mean() for m in masks])) * 100
     log(f"[hybrid] depth kept: {kept:.0f}% of pixels (median per frame)")
 
@@ -223,7 +273,9 @@ def main():
         "frames_total": n_frames, "depth_pixels_kept_median_pct": round(kept, 1),
         "hybrid": {"frames_fused": len(views), "metres_per_sfm_unit": m_per_unit,
                    "vipe_scale_wobble_pct": round(float(np.std(np.log(scales))) * 100, 2),
-                   "depth_vs_sfm_points_logmad_pct": round(float(np.median(spreads)) * 100, 2)}}))
+                   "depth_vs_sfm_points_logmad_pct": round(float(np.median(spreads)) * 100, 2),
+                   "frames_tilt_corrected": n_tilted, "correction": a.correction,
+                   "stereo_pixels_pct": round(float(np.median(stereo_share)) * 100, 1) if stereo_share else 0}}))
     meta = build(dense / "dense.ply", dense / "cameras.json", a.out / "robot", metric_scale=True)
     vdir = a.out / "viewer"
     if vdir.exists():
