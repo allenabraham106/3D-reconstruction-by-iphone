@@ -2,9 +2,9 @@ name: PhoneScan
 
 on:
   push:
-    paths: ["ios/**", "tools/**", "robot_link/**", "tests/test_robot_link.py", "tests/synthetic_room.py", ".github/workflows/phonescan.yml"]
+    paths: ["ios/**", "tools/**", "robot_link/**", "tests/test_robot_link.py", "tests/synthetic_room.py", "sim/**", "tests/test_sim_mujoco.py", ".github/workflows/phonescan.yml"]
   pull_request:
-    paths: ["ios/**", "tools/**", "robot_link/**", "tests/test_robot_link.py", "tests/synthetic_room.py", ".github/workflows/phonescan.yml"]
+    paths: ["ios/**", "tools/**", "robot_link/**", "tests/test_robot_link.py", "tests/synthetic_room.py", "sim/**", "tests/test_sim_mujoco.py", ".github/workflows/phonescan.yml"]
   workflow_dispatch:
 
 jobs:
@@ -43,3 +43,7 @@ jobs:
       - run: python3 tools/test_tools.py
       - name: Robot link (relocalization) tests
         run: python3 tests/test_robot_link.py
+      - name: MuJoCo scene builder (sim/mujoco) tests
+        run: |
+          pip install -r sim/mujoco/requirements.txt
+          python3 tests/test_sim_mujoco.py

@@ -105,3 +105,8 @@ so the script adds 90 degrees to make yaw 0 face +x. It stays off the scan's obs
 - Curtains, window frames and door trim are kept as ragged scan geometry on the walls.
 - The humanoid is a frozen model that is moved, not simulated; no walking controller is connected.
 - A bent or tilted scan (robot_map warns when camera heights spread over 0.5 m) will not fit well.
+- The rendered look is far from the real room: walls are flat-coloured slabs, there is no ceiling (it renders black), and
+  furniture is rough scan mesh. So camera-based tests are not representative yet. A simulated D455 (848x480, 58 deg,
+  1.45 m) touring the IMG_6077 apartment scene localized 40 % of frames with `robot_link/memory.py` against the real-photo
+  memory, against 90 % for real evening frames of the same apartment (0 % for SIFT). Use the scene for navigation and
+  collision tests; for camera tests, render views from the scan's Gaussian splat instead.
