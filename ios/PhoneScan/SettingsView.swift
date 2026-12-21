@@ -13,7 +13,7 @@ struct SettingsView: View {
     @AppStorage(CaptureSettings.Key.showMesh) private var showMesh = true
     @AppStorage(CaptureSettings.Key.showFeaturePoints) private var showFeaturePoints = true
     @AppStorage(CaptureSettings.Key.use4K) private var use4K = false
-    @AppStorage(CaptureSettings.Key.serverURL) private var serverURL = "http://192.168.1.100:8765"
+    @AppStorage(CaptureSettings.Key.serverURL) private var serverURL = ""
     @AppStorage(CaptureSettings.Key.appearance) private var appearance = Appearance.system.rawValue
 
     @State private var showAdvanced = false

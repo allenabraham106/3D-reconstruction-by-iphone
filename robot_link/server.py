@@ -40,6 +40,12 @@ stacks accept to start (or re-start) in a known map, plus /pioneer_home/camera_p
 """
 from __future__ import annotations
 
+import os
+
+# macOS: PyTorch and pycolmap / OpenCV each bundle libomp, and loading both aborts with
+# "OMP: Error #15". Allowing the duplicate is the standard workaround; must be set before
+# any of them is imported.
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 import argparse
 import json
 import math

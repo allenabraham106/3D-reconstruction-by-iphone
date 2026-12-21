@@ -11,7 +11,7 @@ extension RobotLink {
         if busy?.hasPrefix("Localizing") == true { return .localizing }
         if st.map == nil { return .noMap }
         if let r = st.last["robot"], r.ok { return .localized }
-        if let p = lastResult, !p.ok { return .failed }
+        if let p = lastResult, !p.ok, p.source != "phone" { return .failed }
         return .ready
     }
 
@@ -41,6 +41,7 @@ extension RobotLink {
     }
 
     var headline: String {
+        if let h = phoneHeadline { return h }
         let name = pioneerName
         switch pioneerState {
         case .offline: return "\(name) is offline"
@@ -54,6 +55,7 @@ extension RobotLink {
     }
 
     var subline: String {
+        if let s = phoneSubline { return s }
         switch pioneerState {
         case .offline: return "Start robot_link on the robot, then connect in the Robot tab."
         case .noMap: return "Scan a room with this phone, then send the scan to Pioneer."
@@ -68,6 +70,24 @@ extension RobotLink {
     }
 
     var canLocalize: Bool { isConnected && status?.map != nil && busy == nil }
+
+    /// True when the robot link has a camera of its own; otherwise "Localize" uses this phone.
+    var hasRobotCamera: Bool { status?.live?.available == true }
+
+    /// The last result was for this phone rather than the robot.
+    private var phoneResult: Pose? { lastResult?.source == "phone" ? lastResult : nil }
+
+    /// Headline and detail for a phone result, which otherwise read as if the robot failed.
+    var phoneHeadline: String? {
+        guard let p = phoneResult, pioneerState != .localizing, pioneerState != .offline else { return nil }
+        return p.ok ? "Found your phone" : "Couldn't place your phone"
+    }
+
+    var phoneSubline: String? {
+        guard let p = phoneResult, phoneHeadline != nil else { return nil }
+        return p.ok ? String(format: "x %.2f m · y %.2f m · facing %.0f° · %d matches", p.x, p.y, p.yaw_deg, p.inliers)
+                    : p.reason
+    }
 }
 
 /// Home tab: the robot as the hero, its status, four shortcuts and a short list.
@@ -140,7 +160,7 @@ struct HomeView: View {
             } else {
                 QuickAction(title: state == .localized ? "Localize again" : "Localize", symbol: "scope",
                             highlighted: robot.canLocalize, busy: state == .localizing) {
-                    Task { await robot.localizeRobot(robotURL) }
+                    Task { await robot.localizeBest(robotURL, capture: capture) }
                 }
                 .disabled(!robot.canLocalize)
             }
@@ -326,7 +346,7 @@ struct MapScreen: View {
         case .ready, .localizing, .localized, .failed:
             Tile(title: state == .localized ? "Localize again" : "Localize", symbol: "scope",
                  prominent: true, busy: state == .localizing) {
-                Task { await robot.localizeRobot(robotURL) }
+                Task { await robot.localizeBest(robotURL, capture: capture) }
             }
             .disabled(!robot.canLocalize)
             Tile(title: "Send scan", symbol: "square.and.arrow.up",
@@ -338,21 +358,8 @@ struct MapScreen: View {
     /// The camera only runs while scanning, so start it briefly, take one frame, and stop it again.
     private func localizePhone() {
         Task {
-            let started = ProcessInfo.processInfo.systemUptime
-            capture.startSession()
-            // Wait for a fresh, tracked frame (not one left over from before the last pause);
-            // the first run also waits out the camera-permission prompt.
-            var snap: (jpeg: Data, fx: Float, fy: Float, cx: Float, cy: Float)?
-            for _ in 0..<50 {
-                try? await Task.sleep(for: .milliseconds(100))
-                if let f = capture.session.currentFrame, f.timestamp > started, case .normal = f.camera.trackingState {
-                    snap = capture.snapshotForLocalization()
-                    break
-                }
-            }
-            capture.pauseSession()
-            guard let snap else {
-                robot.error = "Couldn't get a camera frame. Check camera access in Settings."
+            guard let snap = await capture.grabLocalizationSnapshot() else {
+                robot.error = "The camera didn't start. If you turned off camera access, turn it back on in Settings."
                 return
             }
             await robot.localizePhone(robotURL, snapshot: snap)

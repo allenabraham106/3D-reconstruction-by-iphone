@@ -112,8 +112,21 @@ final class CaptureLibrary: ObservableObject {
     /// POSTs the zipped capture to `<server>/upload` (see tools/receive_server.py).
     func upload(_ item: CaptureItem, server: String) async {
         let trimmed = server.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            status = "No upload server set. Add one in Settings → Upload server (run tools/receive_server.py on your computer), or use Share to send the scan."
+            return
+        }
         guard let base = URL(string: trimmed), base.scheme != nil else {
             status = "Invalid server URL: \(server)"
+            return
+        }
+        // Check the server is there before zipping and sending hundreds of MB to it.
+        var probe = URLRequest(url: base)
+        probe.timeoutInterval = 5
+        do {
+            _ = try await URLSession.shared.data(for: probe)
+        } catch {
+            status = "Can't reach \(trimmed). Is tools/receive_server.py running there, on the same Wi-Fi? Or use Share to send the scan."
             return
         }
         do {

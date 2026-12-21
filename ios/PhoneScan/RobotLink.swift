@@ -174,6 +174,18 @@ final class RobotLink: ObservableObject {
         await localize(urlString, source: "robot", body: nil, headers: [:])
     }
 
+    /// Localizes the robot with its camera, or this phone when the robot link has none.
+    func localizeBest(_ urlString: String, capture: CaptureManager) async {
+        if hasRobotCamera { await localizeRobot(urlString); return }
+        busy = "Localizing phone…"
+        guard let snap = await capture.grabLocalizationSnapshot() else {
+            busy = nil
+            error = "The camera didn't start. If you turned off camera access, turn it back on in Settings."
+            return
+        }
+        await localizePhone(urlString, snapshot: snap)
+    }
+
     /// Sends the phone's current camera view to the robot link and localizes the phone.
     func localizePhone(_ urlString: String, snapshot: (jpeg: Data, fx: Float, fy: Float, cx: Float, cy: Float)) async {
         let headers = ["Content-Type": "image/jpeg",

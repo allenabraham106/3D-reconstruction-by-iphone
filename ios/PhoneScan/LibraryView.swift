@@ -5,7 +5,7 @@ import UIKit
 struct LibraryView: View {
     @EnvironmentObject private var library: CaptureLibrary
     @EnvironmentObject private var robot: RobotLink
-    @AppStorage(CaptureSettings.Key.serverURL) private var serverURL = "http://192.168.1.100:8765"
+    @AppStorage(CaptureSettings.Key.serverURL) private var serverURL = ""
     @AppStorage(CaptureSettings.Key.robotURL) private var robotURL = "http://pioneer.local:8770"
 
     enum Where: Hashable { case phone, robot }

@@ -287,6 +287,24 @@ final class CaptureManager: NSObject, ObservableObject, ARSessionDelegate {
 
     private lazy var snapshotContext = CIContext()
 
+    /// Starts the camera, lets exposure and focus settle, and returns one frame for localization.
+    /// It does not wait for ARKit tracking: a phone held still stays "initializing" for a long
+    /// time, and localization only needs the image and the intrinsics.
+    @MainActor
+    func grabLocalizationSnapshot() async -> (jpeg: Data, fx: Float, fy: Float, cx: Float, cy: Float)? {
+        let wasRunning = sessionRunning
+        if !wasRunning { startSession() }
+        defer { if !wasRunning { pauseSession() } }
+        var first: TimeInterval?
+        for _ in 0..<80 {  // up to 8 s, which also covers the first-run camera permission prompt
+            try? await Task.sleep(for: .milliseconds(100))
+            guard let f = session.currentFrame else { continue }
+            if first == nil { first = f.timestamp }
+            if let t0 = first, f.timestamp - t0 >= 1.0 { return snapshotForLocalization() }
+        }
+        return nil
+    }
+
     // MARK: HUD
 
     /// Pace, detail, mini-map and guidance. Runs every frame but publishes at most 10 times a second.

@@ -138,16 +138,40 @@ def umeyama(src, dst):
     return s, R, mu_d - s * R @ mu_s
 
 
-def sfm_aligned(cap: Path, frames, out: Path):
+def sfm_aligned(cap: Path, frames, out: Path, max_frames: int = 300, max_side: int = 1280):
+    """No LiDAR: SfM (seeded with the ARKit positions) + dense stereo + TSDF mesh, then one
+    Sim(3) onto the ARKit trajectory, which makes everything metric and gravity-aligned.
+
+    The app keeps a frame every 5 cm / 5 deg, so a few minutes of walking is ~800 full-size
+    frames: as with video, up to `max_frames` evenly spaced keyframes are used, resized to
+    `max_side` px, written to <scan>/frames/ (where robot_link looks for keyframes).
+    Returns the frames used, with their intrinsics scaled to the resized images."""
     from mvs import run_mvs
     from robot_map import read_ply
     from sfm import run_sfm
-    import pycolmap
-    img_dir = cap / Path(frames[0]["rgb"]).parent  # rgb/ (ScanCapture) or images/ (PhoneScan)
-    priors = {Path(f["rgb"]).name: f["C"].tolist() for f in frames}
-    run_sfm(img_dir, out / "sfm", position_priors=priors)
+    from tsdf import read_mesh_ply, write_mesh_ply
+    if len(frames) > max_frames:
+        keep = np.unique(np.linspace(0, len(frames) - 1, max_frames).round().astype(int))
+        frames = [frames[i] for i in keep]
+    img_dir = out.parent / "frames"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    used = []
+    for f in frames:
+        img = cv2.imread(str(cap / f["rgb"]))
+        if img is None:
+            continue
+        sc = min(1.0, max_side / max(img.shape[:2]))
+        if sc < 1.0:
+            img = cv2.resize(img, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA)
+        cv2.imwrite(str(img_dir / Path(f["rgb"]).name), img, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        K = f["K"].copy()
+        K[:2] *= img.shape[1] / f["width"]
+        used.append({**f, "K": K, "width": img.shape[1], "height": img.shape[0]})
+    print(f"[arkit] {len(used)} keyframes at {used[0]['width']}x{used[0]['height']} -> {img_dir}")
+    priors = {Path(f["rgb"]).name: f["C"].tolist() for f in used}
+    run_sfm(img_dir, out / "sfm", position_priors=priors, continuous_video=True)
     P, C, views = run_mvs(out / "sfm" / "sparse_best", img_dir, out / "mvs")
-    by_name = {Path(f["rgb"]).name: f for f in frames}
+    by_name = {Path(f["rgb"]).name: f for f in used}
     src = np.array([v.C for v in views if v.name in by_name])
     dst = np.array([by_name[v.name]["C"] for v in views if v.name in by_name])
     s, R, t = umeyama(src, dst)
@@ -155,7 +179,11 @@ def sfm_aligned(cap: Path, frames, out: Path):
     print(f"[arkit] Sim3 SfM->ARKit: scale={s:.4f}, trajectory RMSE={np.sqrt((err**2).mean())*100:.1f} cm")
     P, C = read_ply(out / "mvs" / "dense.ply")
     write_ply(out / "dense.ply", s * P @ R.T + t, C)
-    return True
+    mesh = out / "mvs" / "mesh.ply"
+    if mesh.exists():  # the TSDF surface, moved into the same metric ARKit frame
+        V, F, Cm = read_mesh_ply(mesh)
+        write_mesh_ply(out / "mesh.ply", (s * V @ R.T + t).astype(np.float32), F, Cm)
+    return used
 
 
 def ingest(cap: Path, out: Path, force_sfm=False):
@@ -166,7 +194,7 @@ def ingest(cap: Path, out: Path, force_sfm=False):
     if has_depth and not force_sfm:
         fuse_lidar(cap, frames, out)
     else:
-        sfm_aligned(cap, frames, out)
+        frames = sfm_aligned(cap, frames, out)
     cams = [{"name": Path(f["rgb"]).name, "R": f["R"].tolist(), "t": f["t"].tolist(),
              "C": f["C"].tolist(), "fx": float(f["K"][0, 0]), "fy": float(f["K"][1, 1]),
              "w": f["width"], "h": f["height"]} for f in frames]

@@ -28,7 +28,7 @@ struct CaptureSettings {
         Key.saveMesh: true,
         Key.showMesh: true,
         Key.use4K: false,
-        Key.serverURL: "http://192.168.1.100:8765",
+        Key.serverURL: "",  // no default: a made-up address made uploads hang
         Key.robotURL: "http://pioneer.local:8770",
         Key.showFeaturePoints: true,
         Key.didOnboard: false,
