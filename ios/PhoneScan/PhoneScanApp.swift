@@ -5,6 +5,7 @@ struct PhoneScanApp: App {
     @StateObject private var capture = CaptureManager()
     @StateObject private var library = CaptureLibrary()
     @StateObject private var robot = RobotLink()
+    @StateObject private var follow = PhoneFollow()
     @AppStorage(CaptureSettings.Key.appearance) private var appearance = Appearance.system.rawValue
 
     init() {
@@ -17,6 +18,7 @@ struct PhoneScanApp: App {
                 .environmentObject(capture)
                 .environmentObject(library)
                 .environmentObject(robot)
+                .environmentObject(follow)
                 .preferredColorScheme(Appearance(rawValue: appearance)?.colorScheme)
                 .tint(Theme.ink)
         }

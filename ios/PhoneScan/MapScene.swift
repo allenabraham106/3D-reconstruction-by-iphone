@@ -54,6 +54,8 @@ struct Map3DView: UIViewRepresentable {
     var path: [SIMD3<Float>]
     var robot: RobotLink.Pose?
     var phone: RobotLink.Pose?
+    /// This phone, live (follow me): Pioneer stands here and turns with the phone.
+    var you: PhoneFollow.MapPose?
     var command: MapCommand?
     /// The connected robot's own model (id, .robot bytes); nil draws the built-in Pioneer.
     var robotModel: (id: String, data: Data)?
@@ -83,7 +85,7 @@ struct Map3DView: UIViewRepresentable {
         if c.cloudCount != cloud.points.count { c.setCloud(cloud); c.recenter(animated: false) }
         if c.pathCount != path.count { c.setPath(path) }
         if c.modelID != (robotModel?.id ?? "builtin") { c.setRobot(robotModel) }
-        c.place(robot: robot, phone: phone)
+        if let you { c.follow(you) } else { c.place(robot: robot, phone: phone) }
         if let command, command != c.lastCommand {
             c.lastCommand = command
             c.run(command.kind)
@@ -99,6 +101,8 @@ struct Map3DView: UIViewRepresentable {
         lazy var robotNode: SCNNode = pioneer?.node ?? Coordinator.makePioneer()
         var modelID = "builtin"
         let phoneNode = Coordinator.makePhone()
+        let youRing = Coordinator.makeYouRing()
+        var following = false
         weak var view: SCNView?
         var cloudCount = -1
         var pathCount = -1
@@ -120,6 +124,8 @@ struct Map3DView: UIViewRepresentable {
             phoneNode.isHidden = true
             scene.rootNode.addChildNode(robotNode)
             scene.rootNode.addChildNode(phoneNode)
+            youRing.isHidden = true
+            scene.rootNode.addChildNode(youRing)
             let light = SCNNode()
             light.light = SCNLight()
             light.light!.type = .ambient
@@ -178,6 +184,7 @@ struct Map3DView: UIViewRepresentable {
         }
 
         func place(robot: RobotLink.Pose?, phone: RobotLink.Pose?) {
+            if following { following = false; youRing.isHidden = true; robotNode.isHidden = true }
             func put(_ node: SCNNode, _ pose: RobotLink.Pose?, height: Float?, walk: Bool = false) {
                 guard let pose, pose.ok else { node.isHidden = true; return }
                 let target = SCNVector3(Float(pose.x), height ?? Float(pose.z), Float(-pose.y))
@@ -200,6 +207,31 @@ struct Map3DView: UIViewRepresentable {
         }
 
         /// Swaps in another team's humanoid (or back to the built-in Pioneer), keeping its place.
+        /// Follow me: Pioneer stands where the phone is (feet on the floor) and faces where it looks.
+        func follow(_ you: PhoneFollow.MapPose) {
+            let target = SCNVector3(you.x, 0, -you.y)
+            let first = !following || robotNode.isHidden
+            following = true
+            phoneNode.isHidden = true
+            robotNode.isHidden = false
+            youRing.isHidden = false
+            let dx = target.x - robotNode.position.x, dz = target.z - robotNode.position.z
+            let dist = (dx * dx + dz * dz).squareRoot()
+            if !first && dist > 0.02 { pioneer?.walk(duration: 0.6) }   // ignored while a step is playing
+            // turn the short way round
+            var yaw = you.yaw
+            let cur = robotNode.eulerAngles.y
+            while yaw - cur > .pi { yaw -= 2 * .pi }
+            while yaw - cur < -.pi { yaw += 2 * .pi }
+            SCNTransaction.begin()
+            SCNTransaction.animationDuration = first ? 0 : 0.12
+            robotNode.position = target
+            robotNode.eulerAngles = SCNVector3(0, yaw, 0)
+            youRing.position = SCNVector3(target.x, 0.01, target.z)
+            SCNTransaction.commit()
+            if first { locateRobot() }
+        }
+
         func setRobot(_ model: (id: String, data: Data)?) {
             let next = model.flatMap { RobotModel.load(data: $0.data) } ?? RobotModel.load()
             modelID = model?.id ?? "builtin"
@@ -303,6 +335,23 @@ struct Map3DView: UIViewRepresentable {
             let rm = SCNMaterial(); rm.diffuse.contents = UIColor(Theme.ink2); rm.lightingModel = .constant
             ring.geometry?.materials = [rm]; ring.eulerAngles = SCNVector3(0, 0, Float.pi / 2)
             node.addChildNode(ring)
+            return node
+        }
+
+        /// "You are here": a bright ring on the floor that slowly pulses.
+        static func makeYouRing() -> SCNNode {
+            let node = SCNNode()
+            let m = SCNMaterial(); m.diffuse.contents = UIColor.systemBlue; m.lightingModel = .constant
+            let disc = SCNNode(geometry: SCNCylinder(radius: 0.38, height: 0.004))
+            let dm = SCNMaterial(); dm.diffuse.contents = UIColor.systemBlue.withAlphaComponent(0.22); dm.lightingModel = .constant
+            disc.geometry?.materials = [dm]
+            let ring = SCNNode(geometry: SCNTorus(ringRadius: 0.4, pipeRadius: 0.02))
+            ring.geometry?.materials = [m]
+            node.addChildNode(disc)
+            node.addChildNode(ring)
+            let pulse = SCNAction.sequence([.scale(to: 1.25, duration: 0.9), .scale(to: 1.0, duration: 0.9)])
+            pulse.timingMode = .easeInEaseOut
+            ring.runAction(.repeatForever(pulse))
             return node
         }
 

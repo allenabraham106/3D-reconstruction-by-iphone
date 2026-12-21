@@ -292,15 +292,25 @@ final class CaptureManager: NSObject, ObservableObject, ARSessionDelegate {
     /// time, and localization only needs the image and the intrinsics.
     @MainActor
     func grabLocalizationSnapshot() async -> (jpeg: Data, fx: Float, fy: Float, cx: Float, cy: Float)? {
+        await grabLocalizationFrame(keepRunning: false)?.snap
+    }
+
+    /// The same, plus ARKit's camera pose for that frame; `keepRunning` leaves the session on
+    /// (for following the phone on the map afterwards).
+    @MainActor
+    func grabLocalizationFrame(keepRunning: Bool)
+        async -> (snap: (jpeg: Data, fx: Float, fy: Float, cx: Float, cy: Float), transform: simd_float4x4)? {
         let wasRunning = sessionRunning
         if !wasRunning { startSession() }
-        defer { if !wasRunning { pauseSession() } }
+        defer { if !wasRunning && !keepRunning { pauseSession() } }
         var first: TimeInterval?
         for _ in 0..<80 {  // up to 8 s, which also covers the first-run camera permission prompt
             try? await Task.sleep(for: .milliseconds(100))
             guard let f = session.currentFrame else { continue }
             if first == nil { first = f.timestamp }
-            if let t0 = first, f.timestamp - t0 >= 1.0 { return snapshotForLocalization() }
+            if let t0 = first, f.timestamp - t0 >= 1.0, let snap = snapshotForLocalization() {
+                return (snap, f.camera.transform)
+            }
         }
         return nil
     }

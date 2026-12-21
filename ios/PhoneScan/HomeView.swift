@@ -92,6 +92,7 @@ extension RobotLink {
 
 /// Home tab: the robot as the hero, its status, four shortcuts and a short list.
 struct HomeView: View {
+    @EnvironmentObject private var follow: PhoneFollow
     var openRobotTab: () -> Void = {}
     var openScansTab: () -> Void = {}
 
@@ -128,6 +129,7 @@ struct HomeView: View {
         }
         .background(Theme.paper)
         .fullScreenCover(isPresented: $showCapture) { CaptureView() }
+        .onChange(of: showCapture) { _, open in if open { follow.stop() } }   // scanning needs the camera
         .fullScreenCover(isPresented: $showLive) { LiveFeedView() }
         .fullScreenCover(isPresented: $showMap) { MapScreen() }
         .sendScanPicker(isPresented: $showSendPicker)
@@ -159,8 +161,11 @@ struct HomeView: View {
                 QuickAction(title: "Connect", symbol: "wifi", highlighted: true) { openRobotTab() }
             } else {
                 QuickAction(title: state == .localized ? "Localize again" : "Localize", symbol: "scope",
-                            highlighted: robot.canLocalize, busy: state == .localizing) {
-                    Task { await robot.localizeBest(robotURL, capture: capture) }
+                            highlighted: robot.canLocalize, busy: state == .localizing || follow.isStarting) {
+                    Task {
+                        await robot.localizeBest(robotURL, capture: capture, follow: follow)
+                        if follow.isFollowing { showMap = true }   // show where you are right away
+                    }
                 }
                 .disabled(!robot.canLocalize)
             }
@@ -205,6 +210,7 @@ struct HomeView: View {
 
 /// Full-screen 3D map: the scan, the route, and where Pioneer and this phone are.
 struct MapScreen: View {
+    @EnvironmentObject private var follow: PhoneFollow
     @EnvironmentObject private var capture: CaptureManager
     @EnvironmentObject private var library: CaptureLibrary
     @EnvironmentObject private var robot: RobotLink
@@ -230,7 +236,9 @@ struct MapScreen: View {
         }
         .background(Theme.paper)
         .onChange(of: mode) { _, m in command = MapCommand(kind: m == .top ? .topDown : .recenter) }
+        .onDisappear { if !showCapture && !showLive { follow.stop() } }
         .fullScreenCover(isPresented: $showCapture) { CaptureView() }
+        .onChange(of: showCapture) { _, open in if open { follow.stop() } }   // scanning needs the camera
         .fullScreenCover(isPresented: $showLive) { LiveFeedView() }
         .sendScanPicker(isPresented: $showSendPicker)
     }
@@ -260,7 +268,7 @@ struct MapScreen: View {
             if let cloud = robot.cloud, !cloud.points.isEmpty {
                 Map3DView(cloud: cloud, path: robot.scanPath,
                           robot: robot.status?.last["robot"], phone: robot.status?.last["phone"],
-                          command: command, robotModel: robot.robotModel)
+                          you: follow.pose, command: command, robotModel: robot.robotModel)
                     .padding(.bottom, 260)
             } else if let grid = robot.status?.grid, let img = robot.topdownImage ?? robot.mapImage {
                 FloorMap(image: img, grid: grid, robot: robot.status?.last["robot"], phone: robot.status?.last["phone"])
@@ -292,8 +300,9 @@ struct MapScreen: View {
             RoundButton(symbol: "video", label: "Pioneer's live camera") { showLive = true }
                 .disabled(robot.status?.live?.available != true)
                 .opacity(robot.status?.live?.available == true ? 1 : 0.4)
-            RoundButton(symbol: "iphone", label: "Localize this phone") { localizePhone() }
-                .disabled(!robot.canLocalize)
+            RoundButton(symbol: follow.isFollowing ? "stop.fill" : "figure.walk",
+                        label: follow.isFollowing ? "Stop following" : "Follow me") { toggleFollow() }
+                .disabled(!robot.canLocalize && !follow.isFollowing)
         }
         .opacity(robot.cloud == nil ? 0 : 1)
         .animation(.easeInOut(duration: 0.2), value: robot.cloud == nil)
@@ -309,6 +318,14 @@ struct MapScreen: View {
                     Text("\(r.inliers) matches").font(.caption.weight(.medium)).foregroundStyle(Theme.ink3)
                 }
             }
+            if follow.isFollowing {
+                StatusLine(text: "\(robot.pioneerName) is where you are", color: Theme.good).padding(.top, 6)
+                Text(follow.walked < 0.3
+                     ? "Walk around: \(robot.pioneerName) moves and turns with your phone."
+                     : String(format: "Following your phone · walked %.1f m", follow.walked))
+                    .font(.subheadline).foregroundStyle(Theme.ink2)
+                    .padding(.top, 10)
+            } else {
             StatusLine(text: robot.headline, color: robot.statusColor).padding(.top, 6)
             if state == .localized, let r = robot.status?.last["robot"] {
                 HStack(spacing: 26) {
@@ -321,6 +338,7 @@ struct MapScreen: View {
                 Text(robot.subline).font(.subheadline).foregroundStyle(Theme.ink2)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 10)
+            }
             }
             HStack(spacing: 10) { buttonsRow(state) }.padding(.top, 22)
         }
@@ -344,25 +362,25 @@ struct MapScreen: View {
                  busy: robot.busy?.hasPrefix("Sending") == true || state == .building) { showSendPicker = true }
                 .disabled(library.items.isEmpty || !robot.isConnected || state == .building)
         case .ready, .localizing, .localized, .failed:
-            Tile(title: state == .localized ? "Localize again" : "Localize", symbol: "scope",
-                 prominent: true, busy: state == .localizing) {
-                Task { await robot.localizeBest(robotURL, capture: capture) }
+            if follow.isFollowing {
+                Tile(title: "Stop following", symbol: "stop.fill", prominent: true) { follow.stop() }
+            } else {
+                Tile(title: state == .localized ? "Localize again" : "Localize", symbol: "scope",
+                     prominent: true, busy: state == .localizing || follow.isStarting) { toggleFollow() }
+                .disabled(!robot.canLocalize)
             }
-            .disabled(!robot.canLocalize)
             Tile(title: "Send scan", symbol: "square.and.arrow.up",
                  busy: robot.busy?.hasPrefix("Sending") == true) { showSendPicker = true }
                 .disabled(library.items.isEmpty)
         }
     }
 
-    /// The camera only runs while scanning, so start it briefly, take one frame, and stop it again.
-    private func localizePhone() {
+    /// Fixes this phone (or the robot, if it has a camera) and then follows the phone on the map.
+    private func toggleFollow() {
+        if follow.isFollowing { follow.stop(); return }
         Task {
-            guard let snap = await capture.grabLocalizationSnapshot() else {
-                robot.error = "The camera didn't start. If you turned off camera access, turn it back on in Settings."
-                return
-            }
-            await robot.localizePhone(robotURL, snapshot: snap)
+            await robot.localizeBest(robotURL, capture: capture, follow: follow)
+            if follow.isFollowing { command = MapCommand(kind: .locateRobot) }
         }
     }
 }

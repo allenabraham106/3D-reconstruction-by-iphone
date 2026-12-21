@@ -175,33 +175,33 @@ final class RobotLink: ObservableObject {
     }
 
     /// Localizes the robot with its camera, or this phone when the robot link has none.
-    func localizeBest(_ urlString: String, capture: CaptureManager) async {
+    /// With no robot camera it fixes this phone and then follows it on the map.
+    func localizeBest(_ urlString: String, capture: CaptureManager, follow: PhoneFollow) async {
         if hasRobotCamera { await localizeRobot(urlString); return }
-        busy = "Localizing phone…"
-        guard let snap = await capture.grabLocalizationSnapshot() else {
-            busy = nil
-            error = "The camera didn't start. If you turned off camera access, turn it back on in Settings."
-            return
-        }
-        await localizePhone(urlString, snapshot: snap)
+        await follow.start(robot: self, url: urlString, capture: capture)
     }
 
     /// Sends the phone's current camera view to the robot link and localizes the phone.
-    func localizePhone(_ urlString: String, snapshot: (jpeg: Data, fx: Float, fy: Float, cx: Float, cy: Float)) async {
+    /// `quiet` (the follow-me re-fixes) shows no busy state or errors and skips the status refresh.
+    @discardableResult
+    func localizePhone(_ urlString: String, snapshot: (jpeg: Data, fx: Float, fy: Float, cx: Float, cy: Float),
+                       quiet: Bool = false) async -> Pose? {
         let headers = ["Content-Type": "image/jpeg",
                        "X-Fx": "\(snapshot.fx)", "X-Fy": "\(snapshot.fy)",
                        "X-Cx": "\(snapshot.cx)", "X-Cy": "\(snapshot.cy)"]
-        await localize(urlString, source: "phone", body: snapshot.jpeg, headers: headers)
+        return await localize(urlString, source: "phone", body: snapshot.jpeg, headers: headers, quiet: quiet)
     }
 
-    private func localize(_ urlString: String, source: String, body: Data?, headers: [String: String]) async {
+    @discardableResult
+    private func localize(_ urlString: String, source: String, body: Data?, headers: [String: String],
+                          quiet: Bool = false) async -> Pose? {
         guard let url = base(urlString),
               var comps = URLComponents(url: url.appendingPathComponent("localize"), resolvingAgainstBaseURL: false)
-        else { return }
+        else { return nil }
         comps.queryItems = [URLQueryItem(name: "source", value: source)]
-        guard let target = comps.url else { return }
-        busy = source == "robot" ? "Localizing robot…" : "Localizing phone…"
-        defer { busy = nil }
+        guard let target = comps.url else { return nil }
+        if !quiet { busy = source == "robot" ? "Localizing robot…" : "Localizing phone…" }
+        defer { if !quiet { busy = nil } }
         var req = URLRequest(url: target)
         req.httpMethod = "POST"
         req.timeoutInterval = 30
@@ -209,15 +209,19 @@ final class RobotLink: ObservableObject {
         do {
             let (data, _) = try await URLSession.shared.upload(for: req, from: body ?? Data())
             if let pose = try? JSONDecoder().decode(Pose.self, from: data) {
+                if quiet { return pose }
                 lastResult = pose
-            } else if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                await refresh(urlString, quiet: true)
+                return pose
+            } else if !quiet, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let reason = obj["reason"] as? String {
                 error = reason
             }
-            await refresh(urlString, quiet: true)
+            if !quiet { await refresh(urlString, quiet: true) }
         } catch {
-            self.error = "Localize failed: \(error.localizedDescription)"
+            if !quiet { self.error = "Localize failed: \(error.localizedDescription)" }
         }
+        return nil
     }
 
     /// Sends a scan to the robot, which reconstructs it and builds a relocalization map.
