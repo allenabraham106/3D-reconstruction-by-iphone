@@ -1,0 +1,107 @@
+# sim/mujoco: scanned room -> MuJoCo scene
+
+Takes the output of this repo's reconstruction (`run.py`) and builds a MuJoCo scene of the scanned room or apartment that a
+robot can be dropped into, plus two scripts to move a camera or a humanoid around in it. Work in progress: nothing walks or is
+simulated physically yet.
+
+```
+phone video ──► run.py ──► build_snapped_scene.py ──► view / check ──► walk_camera.py / place_humanoid.py
+                out/<scan>/robot/        out/<scan>/mujoco/<scene>/
+```
+
+## 1. Reconstruct the room
+
+```bash
+python run.py IMG_1234.MOV --out out        # see the main README; ~1-2 h on 4 CPU cores for 1-2 min of video
+```
+
+Several walks of the same place can be merged first with `recon/merge_scans.py` (see the main README). The scene builder reads
+only `out/<scan>/robot/`, so an ARKit capture or a hybrid / ViPE run works too, as long as that folder has:
+
+| File | Used for |
+|---|---|
+| `mesh_metric.ply` | the visual mesh, and the wall points the walls snap to (metres, Z up, floor at Z=0) |
+| `map_metric.ply` | the floor texture |
+| `voxels.npz` | furniture collision (5 cm obstacle map) |
+| `occupancy_with_inferred.pgm` + `.yaml` | the walkable floor plan (walls, floor), and the planner in `walk_camera.py` |
+
+Scale: video-only scans get their metres from an assumed phone height (1.4 m), which was about 15% low on the iPhone scans
+tried. Measure one real dimension and use `--scale`, or use an ARKit capture (metric). HLG HDR video needs an ffmpeg with
+the `zscale` filter, otherwise frames.py falls back to a plain conversion and colours come out washed out.
+
+## 2. Build the MuJoCo scene
+
+```bash
+pip install -r sim/mujoco/requirements.txt
+S=sim/mujoco; ROBOT=out/<scan>/robot; O=out/<scan>/mujoco        # out/ is gitignored; a scene is 100+ MB
+python $S/build_snapped_scene.py $ROBOT $O/scene                  # also --scale, --faces, --height, --max-z, --min-z, --hull-threshold
+```
+
+| Part | How it is made | Collision |
+|---|---|---|
+| Walls | the walkable footprint simplified to straight edges, each moved onto the dense layer of scan points next to it, one 10 cm slab per edge | boxes |
+| Floor | a flat mesh over the footprint with a colour-graded top-down texture (dark blobs removed); the scan's own floor triangles are dropped so it shows | plane at z=0 |
+| Visual mesh | the scan inside the footprint (about 600k faces, one colour per face, since MuJoCo meshes have no vertex colours); geometry above `--max-z`, floating bits and small holes cleaned | none |
+| Furniture | the voxel map (ignoring anything under `--min-z`) smoothed into a watertight surface and split into convex pieces with CoACD (`--hull-threshold`, lower = tighter) | convex hulls |
+
+Collision geoms are in group 3 (hidden by default). The scan mesh is visual only, because MuJoCo collides a mesh as its convex
+hull, which is useless for a whole room.
+
+## 3. Check and view
+
+```bash
+python $S/check_scene.py $O/scene          # ball on the floor, balls thrown at the walls, previews -> <scene>/previews/
+python $S/render_preview.py $O/scene x     # oblique views with the walls hidden
+
+mjpython $S/view_scene.py $O/scene         # macOS needs mjpython; `python -m mujoco.viewer` crashed on the Mac tried
+```
+
+## 4. Walk a camera or a humanoid around
+
+```bash
+# head-height camera that collides with walls/furniture; saves RGB, depth and ground-truth poses
+mjpython $S/walk_camera.py $O/scene --drive                          # arrow keys (hold), , and . strafe
+python   $S/walk_camera.py $O/scene --tour 5 --seconds 120 --out run1   # A* between random walkable spots
+python   $S/walk_camera.py $O/scene --waypoints "1,2;3,2;3,-1" --out run1
+
+# a humanoid (the Pioneer whole-body MJCF from the pioneer_humanoid repo), frozen pose, only x / y / yaw change
+export PIONEER_HUMANOID_XML=~/pioneer_humanoid/assets/pioneer_whole_body_humanoid/pioneer_whole_body_humanoid.xml   # or --humanoid
+mjpython $S/place_humanoid.py $O/scene --drive                       # arrow keys (hold), --turn-speed, --speed
+python   $S/place_humanoid.py $O/scene --x 1 --y 2 --yaw 90 --render shot.png
+python   $S/place_humanoid.py $O/scene --tour 4 --out run1           # chase-camera frames + mp4
+
+python tests/test_sim_mujoco.py                                       # builds a scene from a synthetic room and checks it
+```
+
+`walk_camera.py`: a capsule on three joints (slide x, slide y, hinge yaw) with a camera "head" at `--height` metres.
+Scripted runs write `frames/`, `depth/` (float16 metres), `poses_tum.txt` and `run.mp4` (needs ffmpeg). `--tour` plans
+with A* on the scan's occupancy map; with no waypoints it just walks forward and turns when blocked, which is weak.
+Hold-to-move uses a macOS key-state call (the viewer's own callback only fires on key release); elsewhere it falls back
+to one step per key release. Arrow keys only: letters are viewer shortcuts (W = wireframe turns the view black).
+
+`place_humanoid.py`: merges the humanoid's meshes into the scene (no actuators, loop constraints, lights or floor) under a
+parent body with three joints and calls only `mj_forward`, so there is no physics. The model faces -y in its own frame,
+so the script adds 90 degrees to make yaw 0 face +x. It stays off the scan's obstacles using the occupancy map
+(`--no-block` turns that off). Both scripts need the scene's `footprint.npz`; the occupancy map is found at
+`<scene>/../../robot` or via `--map` (walk_camera).
+
+## Files
+
+| File | Role |
+|---|---|
+| `build_snapped_scene.py` | the scene builder |
+| `scene_utils.py` | helpers for it: mesh cleanup and decimation, the flat-colour-per-face OBJ writer, the occupancy-map reader |
+| `scene_info.py` | a scene's centre, size and an inside-the-room test (from `footprint.npz`) |
+| `check_scene.py`, `render_preview.py`, `view_scene.py` | physics check, preview renders, 3D viewer |
+| `walk_camera.py`, `place_humanoid.py` | the camera walker and the humanoid placer |
+
+## Known limits
+
+- The scan has holes and rough surfaces where the camera never saw (cables, thin legs, glass, dark corners), and the
+  furniture is not separated into objects.
+- Colours are baked lighting, washed out when the HDR fallback was used.
+- Scale is a guess for video-only scans.
+- Collision hulls are chunky around big furniture, and anything under `--min-z` (15 cm: rugs, floor clutter) has no collision.
+- Curtains, window frames and door trim are kept as ragged scan geometry on the walls.
+- The humanoid is a frozen model that is moved, not simulated; no walking controller is connected.
+- A bent or tilted scan (robot_map warns when camera heights spread over 0.5 m) will not fit well.

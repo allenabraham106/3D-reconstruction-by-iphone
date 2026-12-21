@@ -1,0 +1,8 @@
+mujoco>=3.3
+numpy
+scipy
+trimesh
+fast-simplification
+opencv-python-headless
+scikit-image      # build_snapped_scene.py (marching cubes)
+coacd             # build_snapped_scene.py (convex decomposition)
