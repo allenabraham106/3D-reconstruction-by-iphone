@@ -219,6 +219,7 @@ struct MapScreen: View {
 
     enum ViewMode: Hashable { case threeD, top }
     @State private var mode: ViewMode = .threeD
+    @State private var bigInset = false
     @State private var command: MapCommand?
     @State private var showCapture = false
     @State private var showSendPicker = false
@@ -229,7 +230,12 @@ struct MapScreen: View {
             map.ignoresSafeArea(edges: .top)
             VStack(spacing: 0) {
                 topBar.padding(.horizontal, 16).padding(.top, 8)
-                HStack { Spacer(); buttons }.padding(.horizontal, 16).padding(.top, 12)
+                HStack(alignment: .top) {
+                    if follow.isFollowing { cameraInset }
+                    Spacer()
+                    buttons
+                }
+                .padding(.horizontal, 16).padding(.top, 12)
                 Spacer(minLength: 0)
                 card
             }
@@ -287,6 +293,25 @@ struct MapScreen: View {
                 .padding(.bottom, 280)
             }
         }
+    }
+
+    /// What the phone sees while following, so one screen recording shows both views.
+    private var cameraInset: some View {
+        let size = bigInset ? CGSize(width: 210, height: 280) : CGSize(width: 120, height: 160)
+        return ARViewContainer(session: capture.session, showMesh: false)
+            .frame(width: size.width, height: size.height)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(.white.opacity(0.85), lineWidth: 2))
+            .overlay(alignment: .bottomLeading) {
+                Text("Your camera").font(.caption2.weight(.semibold)).foregroundStyle(.white)
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(.black.opacity(0.55), in: Capsule())
+                    .padding(6)
+            }
+            .shadow(color: .black.opacity(0.3), radius: 8, y: 3)
+            .onTapGesture { withAnimation(.spring(duration: 0.3)) { bigInset.toggle() } }
+            .transition(.scale(scale: 0.6, anchor: .topLeading).combined(with: .opacity))
+            .accessibilityLabel("Camera view. Tap to resize.")
     }
 
     private var buttons: some View {
