@@ -256,7 +256,7 @@ This serves `/map` (nav2 `map_server`, 5 cm occupancy grid), `/pioneer/voxels` (
 | <img src="docs/images/pioneer-home/home-dark.webp" width="180"> | <img src="docs/images/pioneer-home/map-dark.webp" width="180"> | <img src="docs/images/pioneer-home/mapping-dark.webp" width="180"> | <img src="docs/images/pioneer-home/scans-dark.webp" width="180"> |
 | Home: Pioneer and its status | Map: Pioneer localized | Mapping | Scans |
 
-*Mockups drawn from the SwiftUI layout, light and dark (the app follows the system setting, or pick one in Settings); the app compiles in CI but hasn't run on a phone yet.*
+*Mockups drawn from the SwiftUI layout, light and dark (the app follows the system setting, or pick one in Settings); the app itself runs on an iPhone 17.*
 
 **Home** shows Pioneer itself (a studio render of the final humanoid), a one-line status (Offline, Localized · living-room, Building the map…) and a headline that follows what it's doing, four round shortcuts (Localize, Scan room, Send scan, Map) and a short list. **Map** opens full screen: the scan as a coloured point cloud you can orbit (walls cut at 1.4 m so you see into the room), the scan route as a trail, and **Pioneer built from its URDF** (`pioneer_whole_body_humanoid.urdf`: hands, every finger joint, 6-joint legs), standing where it last localized and walking to each new fix. Round buttons find Pioneer, recenter, fly through the scan and localize the phone; a 3D / Top switch sits at the top, and the card below gives the map, Pioneer's position and the next action.
 
@@ -266,7 +266,7 @@ In short: open `ios/PhoneScan.xcodeproj`, pick your team, run it on the phone, s
 
 `ios/ScanCapture/` + `ios/project.yml` is an earlier, smaller prototype that writes `frames.jsonl` + raw `.bin` depth. The pipeline reads both formats.
 
-> Pioneer Home compiles in CI (GitHub Actions, Xcode on macOS) but hasn't run on a device yet. The Python side is tested against synthetic captures in both apps' exact formats. Expect a small fix or two on first build.
+> Tested on a base iPhone 17 (no LiDAR): one basement scan of 785 frames went phone → map → robot link → back to the phone, live. LiDAR captures are only tested with synthetic data in the app's format.
 
 ## Robot link: localize the robot in the phone's map (`robot_link/`)
 
@@ -286,6 +286,7 @@ In the app, open the **Robot** tab and connect to `http://<robot>:8770`; then us
 
 * **Localize robot**: the robot grabs a frame from its camera (the Pioneer's D455) and localizes it. With `--ros`, the fix is published as `/initialpose` (`PoseWithCovarianceStamped`, frame `map`), so nav2's AMCL or the robot's own SLAM can start, or restart, in the phone-built map. The camera pose also goes out on `/pioneer_home/camera_pose`.
 * **Localize this phone**: sends the phone's current camera view instead. You can test the whole loop with just a phone, before the robot is involved.
+* **Follow me** (walking-figure button on the map): the phone localizes once, then ARKit tracks it, and Pioneer stands where you stand, turns as you turn and leaves a trail. A quiet new fix about every 6 s corrects drift. It is drawn 0.3 m behind the phone and kept on open floor, a small picture shows what the camera sees (tap to enlarge), and after you stop it stays put as "You are here".
 * **Live camera**: the video button on Home opens Pioneer's view, the robot camera's live feed (`GET /camera/stream`, MJPEG at about 10 fps, at most 960 px wide; one capture thread shared by all viewers, which only runs while someone is watching). **Localize from this view** runs a fix on what it shows.
 * **Send a scan to the robot**: uploads a capture; the robot runs `run.py --arkit` and builds the relocalization map itself.
 * The 3D map shows both positions and headings (`/map/cloud.ply`, `/map/path.json`, `/map/topdown.png` feed it).
@@ -324,6 +325,21 @@ Most of the "wrong" answers (frames 102-118) fall where the ground truth is weak
 Still to do: test on the D455 (its left IR camera is greyscale and has a different field of view than the phone); render references from the scan's splat at the robot's camera height, as MERLoc does, instead of using the phone's keyframes; and run it on the robot's GPU (the CPU times above are dominated by ALIKED and LightGlue).
 
 <br clear="right">
+
+## Simulation: the scan in MuJoCo (`sim/mujoco/`)
+
+Turns a scan into a MuJoCo room a robot can be dropped into: straight walls, a flat floor, the scan as the visual mesh and convex pieces for collision. Optionally, an open-vocabulary detector (YOLOE) finds the furniture in the video frames and each object becomes its **own body** with its own shape and weight, so it can be pushed or picked up.
+
+```bash
+pip install -r sim/mujoco/requirements.txt
+python sim/mujoco/build_snapped_scene.py out/<scan>/robot out/<scan>/mujoco/scene            # the room as one piece
+
+pip install ultralytics                                                                      # AGPL-3.0, only for this step
+python sim/mujoco/segment_objects.py out/<scan>                                              # find the objects (~8 min on CPU)
+python sim/mujoco/build_snapped_scene.py out/<scan>/robot out/<scan>/mujoco/scene_objects --objects out/<scan>/objects
+```
+
+On the iPhone 17 basement scan this gave 26 separate objects (couches, tables, pillows, a chair, a lamp...). They stay exactly where they were scanned until something touches them. Limits: weights are typical values per class, unseen sides are guessed or left open, one large plant is wedged against the wall, and the humanoid is posed and animated in the scene, not walking under physics. Viewing, camera tours and placing the humanoid: [`sim/mujoco/README.md`](sim/mujoco/README.md).
 
 ## Bring your own humanoid
 

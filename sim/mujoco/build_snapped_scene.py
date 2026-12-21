@@ -14,11 +14,15 @@ Write scenes to out/<scan>/mujoco/<name> (out/ is gitignored; a scene is 100+ MB
   collision : the voxel map (ignoring anything under --min-z, floor noise) smoothed into a watertight surface and split
               into convex pieces with CoACD (--hull-threshold, lower = tighter hulls), plus the wall slabs and a floor plane
               (hidden, group 3)
+  objects   : with --objects (from segment_objects.py), every movable object is cut out of the room and becomes a free body
+              with its own mesh, convex pieces and mass. They start asleep (MuJoCo's sleeping islands): each stays exactly
+              where it was scanned until something touches it
 
 --scale rescales everything: video-only scans get their metres from an assumed phone height, so measure one real dimension.
 Needs: numpy scipy opencv trimesh fast-simplification scikit-image coacd.
 """
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -131,6 +135,171 @@ def fill_small_holes(v, f, max_edges=30, max_diam=0.35):
     return (np.vstack([f, np.array(new)]) if new else f), len(new)
 
 
+def convex_pieces(G, org, vs, threshold, min_vox=60, level=0.45):
+    """Occupied voxels (bool grid, world corner org, cell vs) -> smooth watertight surface -> convex pieces [(verts, faces)].
+    level: smoothing cutoff; 0.45 drops one-voxel-thin sheets, a lower one keeps them (and thickens them by about half a voxel)."""
+    import coacd
+    from skimage.measure import marching_cubes
+    pad = 1 if level >= 0.45 else 3                                      # the smoothed surface must end inside the grid
+    G = ndi.binary_closing(np.pad(G, pad), structure=np.ones((3, 3, 3)))
+    lab, _ = ndi.label(ndi.gaussian_filter(G.astype(float), 1.0) > level)
+    sz = np.bincount(lab.ravel()); sz[0] = 0
+    pieces, groups = [], np.where(sz >= min_vox)[0]
+    for c in groups:
+        sub = np.pad(lab == c, 1) * 1.0
+        vm, fm, _, _ = marching_cubes(ndi.gaussian_filter(sub, 0.7), 0.5)
+        mesh = trimesh.Trimesh(vm, fm, process=True)
+        if len(mesh.faces) > 20000:
+            mesh = mesh.simplify_quadric_decimation(face_count=20000)
+        mesh = trimesh.Trimesh(org + (mesh.vertices - pad - 1 + 0.5) * vs, mesh.faces, process=True)   # undo both pads
+        mesh.fix_normals()
+        pieces += coacd.run_coacd(coacd.Mesh(np.asarray(mesh.vertices, float), np.asarray(mesh.faces, int)),
+                                  threshold=threshold, max_convex_hull=64, preprocess_mode="auto", seed=0)
+    return pieces, len(groups)
+
+
+def trim(piece, others, gap=0.002, min_side=0.01):
+    """Cut a convex piece back with one flat cut per convex solid it overlaps, along the direction of least overlap.
+    Returns the piece, or None when next to nothing is left. Solids are (vertices, faces)."""
+    from scipy.spatial import ConvexHull, QhullError
+    q, g = np.asarray(piece[0], float), piece[1]
+    for (o, og) in others:
+        if (q.max(0) <= o.min(0)).any() or (o.max(0) <= q.min(0)).any():
+            continue
+        n = np.concatenate([np.cross(x[h[:, 1]] - x[h[:, 0]], x[h[:, 2]] - x[h[:, 0]]) for x, h in ((q, g), (o, og))])
+        n = n[np.linalg.norm(n, axis=1) > 1e-10]
+        n = np.concatenate([n, -n]) / np.linalg.norm(np.concatenate([n, n]), axis=1)[:, None]
+        limit = (n @ o.T).min(axis=1)
+        over = (n @ q.T).max(axis=1) - limit
+        b = over.argmin()
+        if over[b] <= 0:
+            continue
+        side = q @ n[b] - (limit[b] - gap)                               # keep the part with side <= 0
+        i, j = np.where((side[:, None] < 0) & (side[None, :] > 0))
+        t = side[i] / (side[i] - side[j])
+        q = np.concatenate([q[side <= 0], q[i] + t[:, None] * (q[j] - q[i])])
+        if len(q) < 4 or np.ptp(q, axis=0).min() < min_side:
+            return None
+        try:
+            h = ConvexHull(q)
+        except QhullError:
+            return None
+        remap = -np.ones(len(q), int); remap[h.vertices] = np.arange(len(h.vertices))
+        t = h.simplices.copy()                                           # Qhull does not orient its triangles: make them face out
+        inward = (np.cross(q[t[:, 1]] - q[t[:, 0]], q[t[:, 2]] - q[t[:, 0]]) * h.equations[:, :3]).sum(1) < 0
+        t[inward] = t[inward][:, ::-1]
+        q, g = q[h.vertices], remap[t]
+    return q, g
+
+
+def load_objects(folder, v, f):
+    """Movable objects from segment_objects.py: (info list, object index per face of the scan mesh or -1)."""
+    d = np.load(folder / "objects.npz"); info = json.loads((folder / "objects.json").read_text())
+    vs = float(d["voxel_size"])
+    owner = {tuple(k): int(o) for k, o in zip(d["keys"], d["owner"])}
+    movable = {x["id"]: i for i, x in enumerate(y for y in info if y["movable"])}
+    keys, inv = np.unique(np.floor(v[f].mean(axis=1) / vs).astype(np.int64), axis=0, return_inverse=True)
+    own = np.array([owner.get(tuple(k), -1) for k in keys])
+    per_key = np.array([movable.get(o, -1) for o in own])
+    objs = [x for x in info if x["movable"]]
+    return objs, adopt_leftovers(objs, keys, own < 0, per_key, vs)[inv.ravel()]
+
+
+def adopt_leftovers(objs, keys, unowned, per_key, vs, low=0.05):
+    """Legs, undersides and other bits the detector missed: voxels no object claimed, inside the outline of a piece of furniture
+    (seen from above) and below its top, go with that furniture."""
+    per_key = per_key.copy()
+    lo = keys[:, :2].min(0) - 8
+    shape = keys[:, :2].max(0) - lo + 9
+    for i, x in enumerate(objs):
+        mine = keys[per_key == i]
+        if not x.get("on_floor", True) or len(mine) == 0 or np.percentile(mine[:, 2], 1) * vs > 0.8:
+            continue
+        P = np.zeros(shape, bool); P[tuple((mine[:, :2] - lo).T)] = True
+        P = ndi.binary_fill_holes(ndi.binary_closing(P, structure=disk(6)))
+        z = (keys[:, 2] + 0.5) * vs
+        per_key[unowned & (per_key < 0) & P[tuple((keys[:, :2] - lo).T)] & (z > low) & (keys[:, 2] <= np.percentile(mine[:, 2], 99))] = i
+    return per_key
+
+
+def support_loose(G, org, vs, loose):
+    """A pillow hides the seat it lies on: fill the furniture grid up to just under each loose object, and clear
+    the space it takes and everything above, so that it can be picked up."""
+    k = np.unique(np.floor((loose - org) / vs).astype(int), axis=0)
+    k = k[((k >= 0) & (k < G.shape)).all(axis=1)]
+    if len(k) == 0:
+        return G
+    L = np.zeros(G.shape, bool); L[tuple(k.T)] = True
+    area = ndi.binary_fill_holes(ndi.binary_closing(np.pad(G.any(axis=2), 8), structure=disk(8)))[8:-8, 8:-8]   # outline from above
+    z = np.arange(G.shape[2])
+    under = (L.any(axis=2) & area)[..., None] & (z < L.argmax(axis=2)[..., None] - 1)
+    up = np.maximum.accumulate(ndi.binary_dilation(L, structure=np.ones((3, 3, 1))), axis=2)
+    return (G | under) & ~up
+
+
+def object_body(info, v, f, col, inside, loose=None, vs=0.03, threshold=0.05):
+    """One object cut from the scan: its faces, and convex pieces that reach the floor if the object stands on it.
+    loose: points of the pillows, lamps, ... that may lie on it."""
+    comps = trimesh.graph.connected_components(trimesh.Trimesh(v, f, process=False).face_adjacency, nodes=np.arange(len(f)), min_len=1)
+    f = f[np.concatenate([c for c in comps if len(c) >= max(20, 0.02 * len(f))] or [np.arange(len(f))])]
+    p = v[f].mean(axis=1)
+    p = p[inside(p[:, :2])]                                              # not into the wall slabs
+    if len(p) == 0:
+        return None
+    on_floor, bottom, top = info.get("on_floor", True), *np.percentile(p[:, 2], [1, 99])
+    if top < 0.12 or (on_floor and bottom > 0.8) or (not on_floor and top - bottom < 0.05):   # only a fragment
+        return None
+    standing = on_floor or bottom < 0.10                                 # the scan rarely sees the bottom 10-20 cm of furniture
+    org = np.append(p[:, :2].min(0), 0.0 if standing else p[:, 2].min())
+    k = np.floor((p - org) / vs).astype(int); k = k[k[:, 2] >= 0]
+    G = np.zeros(k.max(0) + 1, bool); G[tuple(k.T)] = True
+    if standing:
+        low = np.where(G.any(axis=2), G.argmax(axis=2), 10 ** 6)
+        down = low * vs < 0.35
+        ij = np.argwhere(low < 10 ** 6)                                  # legs the camera missed: one at each corner with nothing under it
+        corners = cv2.boxPoints(cv2.minAreaRect(ij.astype(np.float32)))
+        reach = 0.25 * np.linalg.norm(corners[0] - corners[2])
+        legs = [ij[np.argmin(((ij - c) ** 2).sum(1))] for c in corners]
+        seen = np.argwhere(down)
+        for i, j in legs:
+            if len(seen) == 0 or np.linalg.norm(seen - (i, j), axis=1).min() > reach:
+                down[max(i - 1, 0):i + 2, max(j - 1, 0):j + 2] = True
+        low = np.where(low < 10 ** 6, low, int(np.median(low[low < 10 ** 6])))
+        top_z = np.where(G.any(axis=2), G.shape[2] - 1 - G[..., ::-1].argmax(axis=2), -1)
+        P = np.pad(G.any(axis=2), 4)                                     # holes seen from above (glass, glare, never filmed): close them
+        hole = (ndi.binary_fill_holes(ndi.binary_closing(P, structure=disk(4))) & ~P)[4:-4, 4:-4]
+        near_ij = ndi.distance_transform_edt(top_z < 0, return_indices=True, return_distances=False)
+        i, j = np.where(hole)
+        G[i, j, ndi.median_filter(top_z[tuple(near_ij)], 5)[i, j]] = True
+        G |= down[..., None] & (np.arange(G.shape[2]) <= low[..., None])                  # down to the floor
+    if on_floor and loose is not None and len(loose):
+        G = support_loose(G, org, vs, loose)
+    pieces, _ = convex_pieces(G, org, vs, threshold, min_vox=20, level=0.25)
+    if not pieces:
+        return None
+    if standing:                                                         # rest exactly on the floor
+        dz = min(q[:, 2].min() for q, _ in pieces)
+        pieces = [(np.column_stack([q[:, :2], q[:, 2] - dz + 0.001]), g) for q, g in pieces]
+    used = np.unique(f); remap = -np.ones(len(v), int); remap[used] = np.arange(len(used))
+    allv = np.concatenate([q for q, _ in pieces])
+    c = np.append((allv[:, :2].min(0) + allv[:, :2].max(0)) / 2, allv[:, 2].min())
+    return dict(info=info, v=v[used] - c, f=remap[f], col=col[used], center=c, pieces=[(q - c, g) for q, g in pieces])
+
+
+def settle(xml_path, names, seconds=4.0):
+    """Let the scene come to rest. Returns {body: (pos, quat, metres moved, tilt in degrees)}."""
+    import mujoco
+    m = mujoco.MjModel.from_xml_path(str(xml_path)); d = mujoco.MjData(m)
+    mujoco.mj_forward(m, d)
+    ids = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, n) for n in names]
+    p0 = d.xpos[ids].copy()
+    for _ in range(int(seconds / m.opt.timestep)):
+        mujoco.mj_step(m, d)
+        d.qvel[:] *= 0.98                                                # heavy damping: small overlaps ease apart, nothing flies
+    return {n: (d.xpos[i].copy(), d.xquat[i].copy(), float(np.linalg.norm(d.xpos[i] - p)),
+                float(np.degrees(np.arccos(np.clip(d.xmat[i][8], -1, 1))))) for n, i, p in zip(names, ids, p0)}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("robot_dir", type=Path); ap.add_argument("out_dir", type=Path)
@@ -142,6 +311,7 @@ def main():
     ap.add_argument("--min-z", type=float, default=0.15, help="ignore scan voxels below this height (floor noise, rugs, cables) in the collision")
     ap.add_argument("--max-z", type=float, default=2.0, help="drop scan geometry above this height in the scaled scene (ceiling beams, lights, fragments)")
     ap.add_argument("--hull-threshold", type=float, default=0.04, help="CoACD concavity threshold (lower = more, tighter hulls)")
+    ap.add_argument("--objects", type=Path, help="folder from segment_objects.py: make its movable objects separate bodies")
     a = ap.parse_args()
     out = a.out_dir; out.mkdir(parents=True, exist_ok=True); (out / "hulls").mkdir(exist_ok=True)
     s = a.scale
@@ -154,7 +324,20 @@ def main():
     # ---- scan mesh (needed first: its wall points snap the walls)
     m = trimesh.load(a.robot_dir / "mesh_metric.ply", process=False)
     v, f, col, _, _ = clean_mesh(m)
-    wallpts = v[(v[:, 2] > 0.3) & (v[:, 2] < 2.0)][:, :2]
+    objs, fobj = load_objects(a.objects, v, f) if a.objects else ([], np.full(len(f), -1))
+    is_wall = (v[:, 2] > 0.3) & (v[:, 2] < 2.0)
+    if objs:                                                                 # a couch hides the floor under it: it is inside the room,
+        stands = np.isin(fobj, [i for i, x in enumerate(objs) if x.get("on_floor", True)])   # and its back is not a wall
+        c = v[f[stands]].mean(axis=1)
+        ij = ((c[(c[:, 2] > 0.05) & (c[:, 2] < 1.2), :2] - org2) / res).astype(int)
+        ij = ij[((ij >= 0) & (ij < env.shape)).all(axis=1)]
+        n_ = np.zeros(env.shape); np.add.at(n_, tuple(ij.T), 1)
+        cells = np.pad(n_ >= 5, 12)
+        env |= ndi.binary_dilation(ndi.binary_fill_holes(ndi.binary_closing(cells, structure=disk(6))), structure=disk(1))[12:-12, 12:-12]
+        env = ndi.binary_fill_holes(ndi.binary_closing(np.pad(env, 8), structure=disk(4)))[8:-8, 8:-8]
+        is_wall[np.unique(f[fobj >= 0])] = False
+        print(f"footprint with the furniture: {env.sum() * res * res:.1f} m^2")
+    wallpts = v[is_wall][:, :2]
     polys, moved = snapped_polygons(env, org2, res, wallpts)
     allsh = np.concatenate(moved)
     print(f"walls: {sum(len(p) for p in polys)} straight edges; {int((allsh != 0).sum())} snapped to the scan "
@@ -203,6 +386,32 @@ def main():
             b = 4 * n_ + 1
             fh.write(f"f {b}/{b} {b+1}/{b+1} {b+2}/{b+2}\nf {b}/{b} {b+2}/{b+2} {b+3}/{b+3}\n")
 
+    # ---- wall slabs: one 10 cm slab per straight edge, just outside the snapped line
+    slabs = []
+    for P in polys:
+        E = np.roll(P, -1, axis=0) - P; Ln = np.linalg.norm(E, axis=1); D = E / Ln[:, None]
+        area = 0.5 * np.sum(P[:, 0] * np.roll(P[:, 1], -1) - np.roll(P[:, 0], -1) * P[:, 1])
+        outn = np.column_stack([D[:, 1], -D[:, 0]]) * (1 if area > 0 else -1)   # CCW polygon: right-hand normal points out
+        for k in range(len(P)):
+            c = P[k] + E[k] / 2 + outn[k] * 0.05
+            slabs.append((c, Ln[k] / 2 + 0.05, np.arctan2(D[k, 1], D[k, 0])))
+    print(f"wall slabs: {len(slabs)}, {a.height} m high")
+
+    # ---- movable objects, cut out of the scan
+    def inside(q):                                                           # 5 cm clear of the wall faces
+        i = np.clip(((q - org2) / res).astype(int), 0, [W - 1, H - 1])
+        return inner1[i[:, 0], i[:, 1]]
+    inner1 = ndi.binary_erosion(pmask, structure=disk(1))
+    loose = v[f[np.isin(fobj, [i for i, x in enumerate(objs) if not x.get("on_floor", True)])]].mean(axis=1)
+    bodies = [object_body(x, v, f[fobj == i], col, inside, loose) if (fobj == i).sum() >= 50 else None for i, x in enumerate(objs)]
+    for x, b in zip(objs, bodies):
+        if b is None:
+            print(f"  {x['name']}: too little left inside the walls, stays part of the room")
+    cut = np.isin(fobj, [i for i, b in enumerate(bodies) if b is not None])
+    objp = v[f[cut]].mean(axis=1)                                            # where the cut-out objects were
+    bodies = [b for b in bodies if b is not None]
+    f = f[~cut]
+
     # ---- scan mesh inside the outline: drop floor faces, tiny floating bits; fill small holes; grade colours
     near = ndi.binary_dilation(pmask, structure=disk(3))
     cen = v[f].mean(axis=1)
@@ -227,49 +436,47 @@ def main():
     side = write_textured_obj(out / "room.obj", out / "room_tex.png", v, f, col)
     print(f"room.obj: {len(f):,} faces ({side}x{side} texture)")
 
-    # ---- wall slabs: one 10 cm slab per straight edge, just outside the snapped line
-    slabs = []
-    for P in polys:
-        E = np.roll(P, -1, axis=0) - P; Ln = np.linalg.norm(E, axis=1); D = E / Ln[:, None]
-        area = 0.5 * np.sum(P[:, 0] * np.roll(P[:, 1], -1) - np.roll(P[:, 0], -1) * P[:, 1])
-        outn = np.column_stack([D[:, 1], -D[:, 0]]) * (1 if area > 0 else -1)   # CCW polygon: right-hand normal points out
-        for k in range(len(P)):
-            c = P[k] + E[k] / 2 + outn[k] * 0.05
-            slabs.append((c, Ln[k] / 2 + 0.05, np.arctan2(D[k, 1], D[k, 0])))
-    print(f"wall slabs: {len(slabs)}, {a.height} m high")
-
     # ---- furniture collision: smoothed occupancy -> watertight surface -> convex pieces
-    import coacd
-    from skimage.measure import marching_cubes
     vx = np.load(a.robot_dir / "voxels.npz"); vs = float(vx["voxel_size"]); org = vx["origin"]; idx = vx["indices"]
     cv_ = org + (idx + 0.5) * vs
     gi = np.clip(((cv_[:, 0] - org2[0]) / res).astype(int), 0, W - 1); gj = np.clip(((cv_[:, 1] - org2[1]) / res).astype(int), 0, H - 1)
     inner = ndi.binary_erosion(pmask, structure=disk(2))                     # more than 10 cm from the wall faces
     ok = inner[gi, gj] & (cv_[:, 2] * s > a.min_z) & (cv_[:, 2] * s < a.max_z)
+    if len(objp):
+        from scipy.spatial import cKDTree
+        ok &= cKDTree(objp).query(cv_, distance_upper_bound=0.08)[0] > 0.08  # the objects bring their own collision
     idx = idx[ok]
-    G = np.zeros(idx.max(0) + 3, bool); G[idx[:, 0] + 1, idx[:, 1] + 1, idx[:, 2] + 1] = True
-    G = ndi.binary_closing(G, structure=np.ones((3, 3, 3)))
-    sm = ndi.gaussian_filter(G.astype(float), 1.0)
-    lab3, n3 = ndi.label(sm > 0.45)
-    sz = np.bincount(lab3.ravel()); sz[0] = 0
-    pieces, nh = [], 0
-    for c in np.where(sz >= 60)[0]:
-        sub = np.pad(lab3 == c, 1) * 1.0
-        vm, fm_, _, _ = marching_cubes(ndi.gaussian_filter(sub, 0.7), 0.5)
-        mesh = trimesh.Trimesh(vm, fm_, process=True)
-        if len(mesh.faces) > 20000:
-            mesh = mesh.simplify_quadric_decimation(face_count=20000)
-        wv = org + (mesh.vertices - 1 - 1 + 0.5) * vs                          # undo the two pads (one in G, one in sub)
-        mesh = trimesh.Trimesh(wv, mesh.faces, process=True)
-        mesh.fix_normals()
-        parts = coacd.run_coacd(coacd.Mesh(np.asarray(mesh.vertices, float), np.asarray(mesh.faces, int)),
-                                threshold=a.hull_threshold, max_convex_hull=64, preprocess_mode="auto", seed=0)
-        for pv_, pf_ in parts:
-            pieces.append((pv_, pf_)); nh += 1
-    print(f"collision: {len(pieces)} convex pieces from {int((sz >= 60).sum())} furniture groups")
+    pieces, ng = [], 0
+    if len(idx):
+        G = np.zeros(idx.max(0) + 1, bool); G[tuple(idx.T)] = True
+        pieces, ng = convex_pieces(G, org, vs, a.hull_threshold)
+    print(f"collision: {len(pieces)} convex pieces from {ng} furniture groups")
+    if bodies:                                                               # nothing may start inside something else: walls stay,
+        box = trimesh.creation.box                                           # then small objects, then big ones, the room gives way last
+        solids = []
+        for c, hl, th in slabs:
+            w = box((2 * hl, 0.1, a.height), trimesh.transformations.rotation_matrix(th, [0, 0, 1])).apply_translation([*c, a.height / 2])
+            solids.append((np.asarray(w.vertices), np.asarray(w.faces)))
+        for b in sorted(bodies, key=lambda b: (b["info"].get("on_floor", True), sum(np.prod(np.ptp(q, axis=0)) for q, _ in b["pieces"]))):
+            mine = [t for t in (trim((q + b["center"], g), solids) for q, g in b["pieces"]) if t]
+            b["pieces"] = [(q - b["center"], g) for q, g in mine]
+            solids += mine
+        for b in bodies:
+            if not b["pieces"]:
+                print(f"  {b['info']['name']}: dropped, it was entirely inside something else")
+        bodies = [b for b in bodies if b["pieces"]]
+        pieces = [t for t in (trim(p, solids[len(slabs):]) for p in pieces) if t]
     for i, (pv_, pf_) in enumerate(pieces):
         h = trimesh.Trimesh(pv_, pf_)
         h.export(out / "hulls" / f"hull_{i}.obj")
+
+    for b in bodies:
+        n = b["info"]["name"]; (out / "objects").mkdir(exist_ok=True)
+        ov, of, oc = decimate(b["v"], b["f"], grade(np.clip(b["col"], 0, 255).astype(np.uint8)).astype(float), 60000)
+        write_textured_obj(out / "objects" / f"{n}.obj", out / "objects" / f"{n}.png", ov, of, oc)
+        for i, (q, g) in enumerate(b["pieces"]):
+            trimesh.Trimesh(q, g).export(out / "objects" / f"{n}_hull_{i}.obj")
+        b["pose"] = (b["center"] * s, np.array([1.0, 0, 0, 0]))
 
     # ---- scene.xml
     L = ['<mujoco model="scanned_floorplan_snapped">', '  <compiler angle="radian" meshdir="." texturedir="."/>', '  <option gravity="0 0 -9.81"/>',
@@ -280,6 +487,12 @@ def main():
          f'    <mesh name="room" file="room.obj" scale="{s} {s} {s}" inertia="shell"/>', '    <mesh name="floor" file="floor.obj" inertia="shell"/>']
     for i in range(len(pieces)):
         L.append(f'    <mesh name="hull_{i}" file="hulls/hull_{i}.obj" scale="{s} {s} {s}" inertia="convex"/>')
+    sc = f'scale="{s} {s} {s}"'
+    for b in bodies:
+        n = b["info"]["name"]
+        L += [f'    <texture name="{n}_tex" type="2d" file="objects/{n}.png"/>', f'    <material name="{n}_mat" texture="{n}_tex" specular="0" shininess="0"/>',
+              f'    <mesh name="{n}" file="objects/{n}.obj" {sc} inertia="shell"/>']
+        L += [f'    <mesh name="{n}_hull_{i}" file="objects/{n}_hull_{i}.obj" {sc} inertia="convex"/>' for i in range(len(b["pieces"]))]
     L += ['  </asset>', '  <worldbody>', '    <light pos="0 0 6" dir="0 0 -1" diffuse="0.5 0.5 0.5"/>',
           '    <geom name="floor_collision" type="plane" size="40 40 0.1" group="3" rgba="0.5 0.5 0.5 0.0"/>',
           '    <geom name="floor_visual" type="mesh" mesh="floor" material="floor_mat" contype="0" conaffinity="0" group="2"/>',
@@ -290,8 +503,34 @@ def main():
                  f'euler="0 0 {th:.5f}" rgba="{rgba}" group="2"/>')
     for i in range(len(pieces)):
         L.append(f'    <geom name="furn_{i}" type="mesh" mesh="hull_{i}" group="3" rgba="0.8 0.3 0.2 0.0"/>')
-    L += ['  </worldbody>', '</mujoco>']
-    (out / "scene.xml").write_text("\n".join(L))
+
+    def body_xml(b, asleep):
+        n = b["info"]["name"]; pos, quat = b["pose"]
+        vol = np.array([max(trimesh.Trimesh(q, g).convex_hull.volume, 1e-7) for q, g in b["pieces"]])
+        X = [f'    <body name="{n}" pos="{pos[0]:.4f} {pos[1]:.4f} {pos[2]:.4f}" quat="{quat[0]:.6f} {quat[1]:.6f} {quat[2]:.6f} {quat[3]:.6f}"{' sleep="init"' if asleep else ''}>',
+             f'      <freejoint name="{n}_free"/>']
+        X.append(f'      <geom name="{n}_visual" type="mesh" mesh="{n}" material="{n}_mat" contype="0" conaffinity="0" group="2" mass="0"/>')
+        X += [f'      <geom name="{n}_col_{i}" type="mesh" mesh="{n}_hull_{i}" group="3" rgba="0.2 0.6 0.9 0.0" friction="0.8 0.01 0.001" '
+              f'mass="{b["info"]["mass"] * w:.5f}"/>' for i, w in enumerate(vol / vol.sum())]
+        return X + ['    </body>']
+
+    def write(asleep=False):
+        X = [ln for b in bodies for ln in body_xml(b, asleep)]
+        head = [ln.replace('<option gravity="0 0 -9.81"/>', '<option gravity="0 0 -9.81"><flag sleep="enable"/></option>') for ln in L] if asleep else L
+        (out / "scene.xml").write_text("\n".join(head + X + ['  </worldbody>', '</mujoco>']))
+
+    write()
+    if bodies:                                                               # come to rest once, start from there
+        rest = settle(out / "scene.xml", [b["info"]["name"] for b in bodies])
+        print(f"objects: {len(bodies)} free bodies (asleep until touched)")
+        for b in bodies:
+            n = b["info"]["name"]; pos, quat, moved, tilt = rest[n]
+            ok = moved < 0.10 and tilt < 10                                  # else (a leaning pillow slides down): start as scanned
+            if ok:
+                b["pose"] = (pos, quat)
+            print(f"  {n:<18} {b['info']['mass']:5.1f} kg  {len(b['pieces']):2d} pieces  "
+                  + (f"rests {moved * 100:.1f} cm from the scan" if ok else f"starts as scanned (would move {moved * 100:.0f} cm, tilt {tilt:.0f} deg)"))
+        write(asleep=True)
     np.savez(out / "footprint.npz", env=pmask, origin=org2 * s, res=res * s)   # metres in the scaled scene
     print(f"wrote {out/'scene.xml'}")
 

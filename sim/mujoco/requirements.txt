@@ -1,4 +1,4 @@
-mujoco>=3.3
+mujoco>=3.4       # sleeping bodies (scenes with --objects)
 numpy
 scipy
 trimesh

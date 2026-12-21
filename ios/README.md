@@ -27,7 +27,7 @@ Requires iOS 17 or later and Xcode 16 or later.
 
 ## Screens
 
-Mockups drawn from the SwiftUI layout, in light and dark mode. The app compiles in CI but hasn't run on a phone yet.
+Mockups drawn from the SwiftUI layout, in light and dark mode. The app runs on an iPhone 17.
 Full documentation: [`docs/PHONESCAN.md`](../docs/PHONESCAN.md).
 
 | <img src="../docs/images/pioneer-home/home-light.webp" width="180"> | <img src="../docs/images/pioneer-home/map-light.webp" width="180"> | <img src="../docs/images/pioneer-home/mapping-light.webp" width="180"> | <img src="../docs/images/pioneer-home/scans-light.webp" width="180"> |
@@ -39,7 +39,7 @@ Full documentation: [`docs/PHONESCAN.md`](../docs/PHONESCAN.md).
 
 *The Pioneer model the Map screen draws (from the URDF, every joint kept). Home shows a studio render of the final humanoid (`Assets.xcassets/PioneerHero`).*
 
-**Robot tab**: connect to `robot_link.server` on the robot; Home then localizes Pioneer (or this phone) and shows it on the 3D map. See "Robot link" in the main README.
+**Robot tab**: connect to `robot_link.server` on the robot; Home then localizes Pioneer (or this phone) and shows it on the 3D map. **Follow me** on the map makes Pioneer stand where you are and move with you, with a small live camera picture beside it. See "Robot link" in the main README.
 
 The look: white surfaces, ink text, hairline borders, small monospace captions and colour only for state (green = connected, WATonomous blue `#1E5E96` = what Pioneer is doing), all in [`PhoneScan/Theme.swift`](PhoneScan/Theme.swift). The icon and the mascot (onboarding, the empty Scans screen, Settings) are the team's Pioneer plushie, rendered in Blender (blender-harness) on a pale mint wash.
 

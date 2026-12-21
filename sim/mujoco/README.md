@@ -1,8 +1,8 @@
 # sim/mujoco: scanned room -> MuJoCo scene
 
 Takes the output of this repo's reconstruction (`run.py`) and builds a MuJoCo scene of the scanned room or apartment that a
-robot can be dropped into, plus two scripts to move a camera or a humanoid around in it. Work in progress: nothing walks or is
-simulated physically yet.
+robot can be dropped into, plus two scripts to move a camera or a humanoid around in it. Optionally the furniture is split into
+separate bodies that can be pushed and picked up. Work in progress: the humanoid does not walk under physics yet.
 
 ```
 phone video ──► run.py ──► build_snapped_scene.py ──► view / check ──► walk_camera.py / place_humanoid.py
@@ -47,6 +47,27 @@ python $S/build_snapped_scene.py $ROBOT $O/scene                  # also --scale
 Collision geoms are in group 3 (hidden by default). The scan mesh is visual only, because MuJoCo collides a mesh as its convex
 hull, which is useless for a whole room.
 
+### Separate objects (optional)
+
+```bash
+pip install ultralytics                                             # only for this step; AGPL-3.0, unlike the rest of the repo's tools
+python $S/segment_objects.py out/<scan>                             # -> out/<scan>/objects/ (~8 min on 4 CPU cores for 300 keyframes)
+python $S/build_snapped_scene.py $ROBOT $O/scene_objects --objects out/<scan>/objects
+```
+
+`segment_objects.py` runs an open-vocabulary detector (YOLOE, text prompts) on the keyframes, casts every mask onto the scan mesh
+and merges the views that show the same thing. `--classes "couch:60,tv"` picks what to look for: `name:kg` becomes a movable body
+of that weight, a bare name is found but stays part of the room. Detections are cached, so a re-run takes about 30 s
+(`--redetect` starts over). Check `objects/objects.json` before building: set `movable` to false for anything that is bolted down
+(a kitchen counter labelled "desk", say). Weights per class are typical values, not measured.
+
+The builder cuts each movable object out of the room and gives it a free joint, its own mesh and its own convex pieces, trimmed so
+that nothing starts inside anything else. Unseen parts are guessed: furniture is extended down to the floor, a table top gets
+legs, a seat continues under its pillows. Objects start asleep (needs MuJoCo 3.4): each stays exactly as scanned until something
+touches it. The log says which ones would tip over once touched (leaning pillows, a lamp whose foot was never filmed).
+
+In the model, `<name>` is the body, `<name>_free` its joint, `<name>_visual` the mesh and `<name>_col_*` the collision pieces.
+
 ## 3. Check and view
 
 ```bash
@@ -90,6 +111,7 @@ so the script adds 90 degrees to make yaw 0 face +x. It stays off the scan's obs
 | File | Role |
 |---|---|
 | `build_snapped_scene.py` | the scene builder |
+| `segment_objects.py` | finds the separate objects in a scan, for `--objects` |
 | `scene_utils.py` | helpers for it: mesh cleanup and decimation, the flat-colour-per-face OBJ writer, the occupancy-map reader |
 | `scene_info.py` | a scene's centre, size and an inside-the-room test (from `footprint.npz`) |
 | `check_scene.py`, `render_preview.py`, `view_scene.py` | physics check, preview renders, 3D viewer |
@@ -98,7 +120,8 @@ so the script adds 90 degrees to make yaw 0 face +x. It stays off the scan's obs
 ## Known limits
 
 - The scan has holes and rough surfaces where the camera never saw (cables, thin legs, glass, dark corners), and the
-  furniture is not separated into objects.
+  furniture is only separated into objects with `--objects`; an object moved away shows
+  the holes of what it was hiding, and one hemmed in by unrecognised clutter may not budge.
 - Colours are baked lighting, washed out when the HDR fallback was used.
 - Scale is a guess for video-only scans.
 - Collision hulls are chunky around big furniture, and anything under `--min-z` (15 cm: rugs, floor clutter) has no collision.

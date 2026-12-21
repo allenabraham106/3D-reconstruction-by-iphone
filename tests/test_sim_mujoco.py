@@ -184,12 +184,100 @@ class SimMujocoTests(unittest.TestCase):
             pl.move(1.0, 0.0, 0.0)
         self.assertFalse(abs(pl.pose[0] - 0.3) < 0.2 and abs(pl.pose[1]) < 0.2)
 
+    def test_objects_become_free_bodies_that_rest_on_the_floor(self):
+        import json
+        folder = Path(self.tmp.name) / "objects"; folder.mkdir()
+        mesh = trimesh.load(self.robot / "mesh_metric.ply", process=False)
+        t = TABLE
+        c = np.asarray(mesh.triangles_center)
+        table = (c[:, 0] > t[0] - .01) & (c[:, 0] < t[1] + .01) & (c[:, 1] > t[2] - .01) & (c[:, 1] < t[3] + .01) & (c[:, 2] > 0.06)
+        keys = np.unique(np.floor(c[table] / 0.03).astype(np.int64), axis=0)
+        np.savez(folder / "objects.npz", keys=keys, owner=np.zeros(len(keys), int), voxel_size=0.03)
+        (folder / "objects.json").write_text(json.dumps([dict(id=0, name="table_1", label="table", movable=True, mass=20.0)]))
+        scene = self.scene.parent / "scene_objects"
+        r = subprocess.run([sys.executable, str(SIM / "build_snapped_scene.py"), str(self.robot), str(scene), "--objects", str(folder),
+                            "--hull-threshold", "0.1", "--faces", "50000"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+        m = mujoco.MjModel.from_xml_path(str(scene / "scene.xml")); d = mujoco.MjData(m)
+        names = [mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, i) or "" for i in range(m.ngeom)]
+        self.assertFalse([n for n in names if n.startswith("furn_") and n != "furniture_visual"], "the table must not also stay in the room")
+        b = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "table_1")
+        self.assertAlmostEqual(float(m.body_mass[b]), 20.0, delta=0.1)
+        self.assertEqual(m.njnt, 1)
+        mujoco.mj_forward(m, d); start = d.qpos.copy()
+        for _ in range(500):
+            mujoco.mj_step(m, d)
+        np.testing.assert_array_equal(d.qpos, start)                          # asleep: not even a millimetre until touched
+        self.assertAlmostEqual(d.xpos[b][0], (t[0] + t[1]) / 2, delta=0.05)   # stands still where it was scanned
+        self.assertLess(abs(d.xpos[b][2]), 0.03)
+        x0 = d.xpos[b][0]
+        for _ in range(500):                                                  # and slides when pushed hard enough
+            d.xfrc_applied[b][0] = 300.0
+            mujoco.mj_step(m, d)
+        self.assertGreater(d.xpos[b][0] - x0, 0.1)
+
+    def test_trim_removes_overlap_and_keeps_the_rest(self):
+        from build_snapped_scene import trim
+        def cube(lo, hi):
+            b = trimesh.creation.box(np.subtract(hi, lo)).apply_translation(np.add(lo, hi) / 2)
+            return np.asarray(b.vertices), np.asarray(b.faces)
+        seat, pillow = cube((0, 0, 0), (1, 1, 0.5)), cube((0.3, 0.3, 0.45), (0.6, 0.6, 0.8))
+        q, g = trim(seat, [pillow])
+        self.assertAlmostEqual(q[:, 2].max(), 0.448, places=3)                # 5 cm overlap plus the 2 mm gap, taken off the top
+        self.assertAlmostEqual(trimesh.Trimesh(q, g).volume, 0.448, places=3)  # closed, faces pointing out
+        np.testing.assert_array_equal(trim(seat, [cube((2, 0, 0), (3, 1, 1))])[0], seat[0])   # no overlap: untouched
+        self.assertIsNone(trim(cube((.4, .4, .5), (.5, .5, .6)), [pillow]))   # buried: nothing left
+
+    def test_furniture_takes_its_unclaimed_legs_along(self):
+        from build_snapped_scene import adopt_leftovers
+        ij = np.argwhere(np.ones((20, 20)))
+        top = np.column_stack([ij, np.full(len(ij), 15)])
+        other = np.array([[10, 10, 8], [10, 10, 0], [10, 10, 30], [40, 10, 8], [5, 5, 8]])   # leg, floor, above, elsewhere, someone else's
+        keys = np.vstack([top, other]); per_key = np.r_[np.zeros(len(top), int), -np.ones(5, int)]
+        unowned = np.r_[np.zeros(len(top), bool), [True, True, True, True, False]]
+        out = adopt_leftovers([dict(on_floor=True)], keys, unowned, per_key, 0.03)
+        self.assertEqual(out[-5:].tolist(), [0, -1, -1, -1, -1])
+
+    def test_seat_under_a_pillow_is_filled_and_the_pillow_is_free(self):
+        from build_snapped_scene import support_loose
+        G = np.zeros((20, 20, 12), bool); G[:, :, 5] = True; G[6:12, 6:12] = False   # a seat with a hole where the pillow hid it
+        ij = np.argwhere(np.ones((6, 6))) + 6
+        pillow = np.column_stack([ij, np.full(len(ij), 7)]) + 0.5
+        out = support_loose(G, np.zeros(3), 1.0, pillow)
+        self.assertTrue(out[6:12, 6:12, :6].all())
+        self.assertFalse(out[6:12, 6:12, 7:].any())
+
     def test_scene_info_inside_test(self):
         from scene_info import scene_info
         cx, cy, ext, inside, dirs = scene_info(str(self.scene))
         self.assertTrue(inside((0.0, -1.0)))
         self.assertFalse(inside((5.0, 5.0)))
         self.assertEqual(len(dirs), 8)
+
+
+@unittest.skipUnless(HAVE_DEPS, "sim/mujoco requirements not installed")
+class SegmentObjectsTests(unittest.TestCase):
+    """The 3D half of segment_objects.py (no detector needed)."""
+
+    def test_quarter_turns_make_images_upright(self):
+        from segment_objects import quarter_turns
+        def cam(up_x, up_y):                                                  # world up seen in the image (x right, y down)
+            R = np.zeros((3, 3)); R[0, 2], R[1, 2] = up_x, up_y
+            return R
+        img = np.zeros((5, 5)); marks = {(0, -1): (0, 2), (-1, 0): (2, 0), (1, 0): (2, 4), (0, 1): (4, 2)}
+        for up, px in marks.items():                                          # a pixel on the "up" side must end on top
+            im = img.copy(); im[px] = 1
+            self.assertEqual(np.rot90(im, -quarter_turns(cam(*up)))[0, 2], 1, up)
+
+    def test_merge_joins_views_and_keeps_nested_objects_apart(self):
+        from segment_objects import merge
+        couch, pillow = np.arange(0, 1000), np.arange(400, 460)
+        P = [dict(vox=couch[:700], cls=0, score=.9, frame=0), dict(vox=couch[300:], cls=0, score=.9, frame=1),
+             dict(vox=pillow, cls=1, score=.8, frame=0), dict(vox=pillow[5:], cls=1, score=.8, frame=1),
+             dict(vox=np.arange(2000, 2300), cls=0, score=.9, frame=2)]
+        o = sorted(merge(P, 3000, 2), key=lambda o: -(o["votes"] > 0).sum())
+        self.assertEqual([int((x["votes"] > 0).sum()) for x in o], [1000, 300, 60])
+        self.assertEqual([len(x["frames"]) for x in o], [2, 1, 2])
 
 
 if __name__ == "__main__":
