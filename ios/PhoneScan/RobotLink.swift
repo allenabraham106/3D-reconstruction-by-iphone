@@ -67,6 +67,8 @@ final class RobotLink: ObservableObject {
     @Published private(set) var mapImage: UIImage?
     /// Photo-like greyscale top-down view of the scan (same extent as the grid).
     @Published private(set) var topdownImage: UIImage?
+    /// Open floor from the occupancy map, for keeping Pioneer out of furniture.
+    @Published private(set) var freeSpace: FreeSpace?
     /// The coloured 3D scan (ceiling removed) and the route it was scanned along, for the 3D map.
     @Published private(set) var cloud: PointCloud?
     @Published private(set) var scanPath: [SIMD3<Float>] = []
@@ -110,7 +112,7 @@ final class RobotLink: ObservableObject {
 
     private func loadMapImage(_ url: URL, map: String?) async {
         mapImageFor = map
-        guard map != nil else { mapImage = nil; topdownImage = nil; cloud = nil; scanPath = []; return }
+        guard map != nil else { mapImage = nil; topdownImage = nil; cloud = nil; scanPath = []; freeSpace = nil; return }
         loadingMap = true
         defer { loadingMap = false }
         var cloudReq = URLRequest(url: url.appendingPathComponent("map/cloud.ply"))
@@ -130,6 +132,9 @@ final class RobotLink: ObservableObject {
             comps.queryItems = [URLQueryItem(name: "style", value: "mono")]
             if let u = comps.url, let (data, _) = try? await URLSession.shared.data(from: u) {
                 mapImage = UIImage(data: data)
+                if let img = mapImage, let grid = status?.grid {
+                    freeSpace = await Task.detached(priority: .utility) { FreeSpace(image: img, grid: grid) }.value
+                } else { freeSpace = nil }
             }
         }
         if let (data, _) = try? await URLSession.shared.data(from: url.appendingPathComponent("map/topdown.png")) {

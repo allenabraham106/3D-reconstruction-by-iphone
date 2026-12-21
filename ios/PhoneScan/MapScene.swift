@@ -39,6 +39,65 @@ struct PointCloud {
     }
 }
 
+/// Where a person can stand: seen floor at least `clearance` from walls and furniture, from the
+/// nav2 floor map. Used to keep Pioneer out of the couch when following the phone.
+struct FreeSpace {
+    let grid: RobotLink.Grid
+    private let ok: [Bool]       // row 0 = max y, like occupancy.pgm
+
+    /// `image` is the app's "mono" occupancy PNG: free ≈ 232, occupied ≈ 36, unknown ≈ 178 (grey).
+    init?(image: UIImage, grid: RobotLink.Grid, clearance: Double = 0.15) {
+        guard let cg = image.cgImage, grid.width > 0, grid.height > 0 else { return nil }
+        let w = grid.width, h = grid.height
+        var px = [UInt8](repeating: 0, count: w * h)
+        guard let ctx = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        else { return nil }
+        ctx.interpolationQuality = .none
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))   // nearest-neighbour back to one pixel per cell
+        let free = px.map { $0 > 205 }
+        let r = max(0, Int((clearance / grid.resolution).rounded()))
+        var ok = [Bool](repeating: false, count: w * h)
+        for row in 0..<h {
+            for col in 0..<w where free[row * w + col] {
+                var clear = true
+                outer: for dr in -r...r {
+                    for dc in -r...r where dr * dr + dc * dc <= r * r {
+                        let rr = row + dr, cc = col + dc
+                        if rr < 0 || rr >= h || cc < 0 || cc >= w || !free[rr * w + cc] { clear = false; break outer }
+                    }
+                }
+                ok[row * w + col] = clear
+            }
+        }
+        self.grid = grid
+        self.ok = ok
+    }
+
+    /// `p` if it's free, else the nearest free spot within `reach` metres, else nil.
+    func nearestFree(_ p: SIMD2<Float>, reach: Float = 1.0) -> SIMD2<Float>? {
+        let res = Float(grid.resolution), ox = Float(grid.origin[0]), oy = Float(grid.origin[1])
+        let col = Int(((p.x - ox) / res).rounded(.down)), row = grid.height - 1 - Int(((p.y - oy) / res).rounded(.down))
+        func free(_ r: Int, _ c: Int) -> Bool { r >= 0 && r < grid.height && c >= 0 && c < grid.width && ok[r * grid.width + c] }
+        if free(row, col) { return p }
+        let maxRing = Int(reach / res)
+        guard maxRing > 0 else { return nil }
+        for ring in 1...maxRing {
+            var best: (d: Int, r: Int, c: Int)?
+            for dr in -ring...ring {
+                for dc in -ring...ring where max(abs(dr), abs(dc)) == ring && free(row + dr, col + dc) {
+                    let d = dr * dr + dc * dc
+                    if best == nil || d < best!.d { best = (d, row + dr, col + dc) }
+                }
+            }
+            if let b = best {
+                return SIMD2(ox + (Float(b.c) + 0.5) * res, oy + (Float(grid.height - 1 - b.r) + 0.5) * res)
+            }
+        }
+        return nil
+    }
+}
+
 /// One-shot camera moves, triggered from the round buttons.
 struct MapCommand: Equatable {
     enum Kind { case recenter, topDown, locateRobot, flyThrough }
@@ -56,6 +115,8 @@ struct Map3DView: UIViewRepresentable {
     var phone: RobotLink.Pose?
     /// This phone, live (follow me): Pioneer stands here and turns with the phone.
     var you: PhoneFollow.MapPose?
+    /// Keeps Pioneer on open floor while following (nil: no floor map, place it as is).
+    var free: FreeSpace?
     var command: MapCommand?
     /// The connected robot's own model (id, .robot bytes); nil draws the built-in Pioneer.
     var robotModel: (id: String, data: Data)?
@@ -85,7 +146,7 @@ struct Map3DView: UIViewRepresentable {
         if c.cloudCount != cloud.points.count { c.setCloud(cloud); c.recenter(animated: false) }
         if c.pathCount != path.count { c.setPath(path) }
         if c.modelID != (robotModel?.id ?? "builtin") { c.setRobot(robotModel) }
-        if let you { c.follow(you) } else { c.place(robot: robot, phone: phone) }
+        if let you { c.follow(you, free: free) } else { c.place(robot: robot, phone: phone) }
         if let command, command != c.lastCommand {
             c.lastCommand = command
             c.run(command.kind)
@@ -208,8 +269,14 @@ struct Map3DView: UIViewRepresentable {
 
         /// Swaps in another team's humanoid (or back to the built-in Pioneer), keeping its place.
         /// Follow me: Pioneer stands where the phone is (feet on the floor) and faces where it looks.
-        func follow(_ you: PhoneFollow.MapPose) {
-            let target = SCNVector3(you.x, 0, -you.y)
+        func follow(_ you: PhoneFollow.MapPose, free: FreeSpace?) {
+            // The phone is held ~0.3 m in front of the body: stand Pioneer where the person is.
+            var spot = SIMD2(you.x, you.y) - 0.3 * SIMD2(cos(you.yaw), sin(you.yaw))
+            if let free {
+                if let ok = free.nearestFree(spot) { spot = ok }
+                else if !robotNode.isHidden { spot = SIMD2(robotNode.position.x, -robotNode.position.z) }  // stay put
+            }
+            let target = SCNVector3(spot.x, 0, -spot.y)
             let first = !following || robotNode.isHidden
             following = true
             phoneNode.isHidden = true

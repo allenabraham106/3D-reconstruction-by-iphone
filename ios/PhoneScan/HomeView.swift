@@ -236,6 +236,7 @@ struct MapScreen: View {
         }
         .background(Theme.paper)
         .onChange(of: mode) { _, m in command = MapCommand(kind: m == .top ? .topDown : .recenter) }
+        .onChange(of: robot.status?.map) { _, _ in follow.clear() }
         .onDisappear { if !showCapture && !showLive { follow.stop() } }
         .fullScreenCover(isPresented: $showCapture) { CaptureView() }
         .onChange(of: showCapture) { _, open in if open { follow.stop() } }   // scanning needs the camera
@@ -268,7 +269,7 @@ struct MapScreen: View {
             if let cloud = robot.cloud, !cloud.points.isEmpty {
                 Map3DView(cloud: cloud, path: robot.scanPath,
                           robot: robot.status?.last["robot"], phone: robot.status?.last["phone"],
-                          you: follow.pose, command: command, robotModel: robot.robotModel)
+                          you: follow.pose, free: robot.freeSpace, command: command, robotModel: robot.robotModel)
                     .padding(.bottom, 260)
             } else if let grid = robot.status?.grid, let img = robot.topdownImage ?? robot.mapImage {
                 FloorMap(image: img, grid: grid, robot: robot.status?.last["robot"], phone: robot.status?.last["phone"])
@@ -318,9 +319,12 @@ struct MapScreen: View {
                     Text("\(r.inliers) matches").font(.caption.weight(.medium)).foregroundStyle(Theme.ink3)
                 }
             }
-            if follow.isFollowing {
-                StatusLine(text: "\(robot.pioneerName) is where you are", color: Theme.good).padding(.top, 6)
-                Text(follow.walked < 0.3
+            if follow.isFollowing || follow.pose != nil {
+                StatusLine(text: follow.isFollowing ? "\(robot.pioneerName) is where you are" : "You are here",
+                           color: follow.isFollowing ? Theme.good : Theme.accent).padding(.top, 6)
+                Text(!follow.isFollowing
+                     ? "Your last position, in the blue ring. Tap Follow me to track again."
+                     : follow.walked < 0.3
                      ? "Walk around: \(robot.pioneerName) moves and turns with your phone."
                      : String(format: "Following your phone · walked %.1f m", follow.walked))
                     .font(.subheadline).foregroundStyle(Theme.ink2)
@@ -365,7 +369,8 @@ struct MapScreen: View {
             if follow.isFollowing {
                 Tile(title: "Stop following", symbol: "stop.fill", prominent: true) { follow.stop() }
             } else {
-                Tile(title: state == .localized ? "Localize again" : "Localize", symbol: "scope",
+                Tile(title: follow.pose != nil ? "Follow me" : state == .localized ? "Localize again" : "Localize",
+                     symbol: follow.pose != nil ? "figure.walk" : "scope",
                      prominent: true, busy: state == .localizing || follow.isStarting) { toggleFollow() }
                 .disabled(!robot.canLocalize)
             }

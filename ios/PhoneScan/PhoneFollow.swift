@@ -46,7 +46,6 @@ final class PhoneFollow: ObservableObject {
         guard let fix = await robot.localizePhone(url, snapshot: grab.snap), fix.ok else {
             capture.pauseSession()
             isFollowing = false
-            pose = nil
             return
         }
         setTie(fix: fix, at: grab.transform)
@@ -56,13 +55,16 @@ final class PhoneFollow: ObservableObject {
         loop = Task { [weak self] in await self?.run(robot: robot, url: url) }
     }
 
+    /// Stops tracking but keeps the last pose, so the map still shows where you are.
     func stop() {
         stopLoop()
+        if isFollowing { capture?.pauseSession() }
         isFollowing = false
-        pose = nil
         tie = nil
-        capture?.pauseSession()
     }
+
+    /// Forgets the last pose too (another map was loaded).
+    func clear() { stop(); pose = nil }
 
     private func stopLoop() { loop?.cancel(); loop = nil }
 
