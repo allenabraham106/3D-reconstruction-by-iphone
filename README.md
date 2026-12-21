@@ -276,6 +276,7 @@ The phone builds the map, and the robot localizes itself in it. `robot_link` tur
 
 ```bash
 python -m robot_link.reloc_map out/living-room          # once per map (seconds)
+python -m robot_link.memory out/living-room             # optional, recommended: learned-feature memory (minutes)
 python -m robot_link.server --maps out --camera realsense --ros
 #   --camera ros:/camera/color/image_raw   use a ROS 2 image topic (+ camera_info) instead
 #   --base-from-camera "0.08 0 1.45 0 0 0"  camera mount on the base (m, deg)
@@ -302,7 +303,25 @@ Tested (`python tests/test_robot_link.py`, also in CI): views that were never ke
 | appearance retrieval + ALIKED / LightGlue | 38 % | 38 % | 50 % |
 | **pose retrieval + ALIKED / LightGlue** | **88 %** | **73 %** | **91 %** |
 
-Hits are 3-5 cm off, at ~0.5 s per frame on a laptop CPU. Neither half alone does it: it takes both the pose prior and the learned features. Still to do: move this into `robot_link/localize.py`; make the first fix (no prior yet) work in the dark, where appearance retrieval reaches only 38 % (start from a known spot such as the dock, or use a stronger image search); and render references from the scan's splat at the robot's camera height, as MERLoc does, instead of using the phone's keyframes.
+Hits are 3-5 cm off, at ~0.5 s per frame on a laptop CPU. Neither half alone does it: it takes both the pose prior and the learned features.
+
+**In the robot link: the relocalization memory** (`robot_link/memory.py`). `python -m robot_link.memory out/<map>` keeps every keyframe with ALIKED features (or `--features xfeat`, the features Pioneer's own SLAM uses). It also stores a VLAD descriptor for the appearance search. Each feature's 3D point comes from casting a ray into the map's own mesh from the keyframe's pose, so it works for any map (CPU, hybrid, ViPE, ARKit) and is already in the robot map frame. When a map has a memory, the server uses it:
+
+* **First fix** (no prior): the 12 references with the most similar VLAD descriptor are each matched with LightGlue, and the best 4 go into one PnP + RANSAC solve. Matching, not the global descriptor, decides.
+* **Later fixes**: the 4 references nearest the prior, best view alignment first. The prior is the same camera's last fix if under 30 s old, or one the caller sends (`POST /localize?...&x=&y=&yaw=`, e.g. from odometry).
+* **Look-alike guard**: a fix more than 1 m or 45 deg from its prior is not trusted (the prior may have pointed at an identical door or poster) and is solved again by appearance. MERLoc has no such check; a robot acting on a confident wrong pose is worse than one that asks again.
+
+Replaying the whole dim evening walk (IMG_6070) through the daytime map (IMG_6077, CPU pipeline), with `tools/reloc_track_test.py` and ground truth from `recon/merge_scans.py --cameras-only`:
+
+| every 2nd evening keyframe (111) | right (25 cm / 10 deg) | wrong | median error | time per frame (laptop CPU) |
+|---|---|---|---|---|
+| SIFT vs whole map (`localize.py`) | 22 (20 %) | 1 | 1.3 cm | 0.3 s |
+| memory, first fix (no prior) | **103 (93 %)** | 6 | 2.1 cm | 2.0 s |
+| memory, tracking (previous fix as prior) | 100 (90 %) | 9 | 2.1 cm | 1.0 s |
+
+Most of the "wrong" answers (frames 102-118) fall where the ground truth is weakest. Those evening frames came from a separately solved piece of that walk, attached to the rest at one end. The error grows steadily along it (0.5 to 0.84 m), and both modes agree on the same poses, so the truth there is probably off, not the localizer. They are still counted as wrong.
+
+Still to do: test on the D455 (its left IR camera is greyscale and has a different field of view than the phone); render references from the scan's splat at the robot's camera height, as MERLoc does, instead of using the phone's keyframes; and run it on the robot's GPU (the CPU times above are dominated by ALIKED and LightGlue).
 
 <br clear="right">
 

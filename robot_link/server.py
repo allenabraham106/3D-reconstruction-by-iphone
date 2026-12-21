@@ -10,7 +10,7 @@ Run it on the robot's computer (or a laptop next to it):
 The app connects to http://<robot>:8770 and can:
 
     GET  /status                 robot name, active map, camera, last poses, build progress
-    GET  /maps                   maps that are ready (out/<name>/robot/reloc_map.npz)
+    GET  /maps                   maps that are ready (out/<name>/robot/memory.npz or reloc_map.npz)
     POST /maps/activate?name=X   switch the active map
     GET  /map/info               occupancy grid size / resolution / origin (nav2 conventions)
     GET  /map/occupancy.png      the nav2 floor map (?style=mono for the app's paper look)
@@ -23,6 +23,8 @@ The app connects to http://<robot>:8770 and can:
                                  404 if none, and the app shows its built-in Pioneer
     POST /localize?source=robot  grab a frame from the robot camera and localize it
     POST /localize?source=phone  body = JPEG, headers X-Fx X-Fy X-Cx X-Cy: localize the phone
+         &x=&y=[&z=&yaw=]        optional pose prior in the map frame (e.g. from odometry); without
+                                 one, a fix from the same source in the last 30 s is the prior
     POST /upload                 body = zipped Pioneer Home capture, header X-Capture-Name:
                                  runs run.py --arkit, then builds the relocalization map
 
@@ -355,11 +357,20 @@ class RobotLink:
     def available_maps(self) -> list[str]:
         if not self.maps_root.exists():
             return []
-        found = [p.parent.parent for p in self.maps_root.glob("*/robot/reloc_map.npz")]
+        found = {p.parent.parent for pat in ("*/robot/memory.npz", "*/robot/reloc_map.npz")
+                 for p in self.maps_root.glob(pat)}
         return [p.name for p in sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)]
 
     def activate(self, name: str) -> None:
-        loc = Localizer(self.maps_root / name)
+        loc = None
+        if (self.maps_root / name / "robot" / "memory.npz").exists():
+            try:  # learned features + pose retrieval: robust to lighting change (memory.py)
+                from .memory import MemoryLocalizer
+                loc = MemoryLocalizer(self.maps_root / name)
+            except ImportError as e:
+                sys.stderr.write(f"[robot_link] memory.npz found but {e}: using the SIFT map\n")
+        if loc is None:
+            loc = Localizer(self.maps_root / name)
         with self.lock:
             self.active, self.localizer = name, loc
             self.last = {}
@@ -373,13 +384,23 @@ class RobotLink:
                          "fps": round(self.frames.measured_fps, 1), "size": list(self.frames.size)},
                 "grid": info, "last": self.last, "job": self.job}
 
-    def localize(self, source: str, image: np.ndarray | None = None, K: np.ndarray | None = None) -> dict:
+    PRIOR_MAX_AGE = 30.0  # s: how long a previous fix is trusted as the next one's prior
+
+    def localize(self, source: str, image: np.ndarray | None = None, K: np.ndarray | None = None,
+                 prior: dict | None = None) -> dict:
         if self.localizer is None:
             return {"ok": False, "reason": "no map loaded yet: send a scan from the app first"}
         if image is None:
             image, K = self.camera.grab()
         t0 = time.time()
-        pose = self.localizer.localize(image, K)
+        if hasattr(self.localizer, "_pose_retrieve"):  # MemoryLocalizer takes a pose prior
+            if prior is None:  # the previous fix from the same camera, if recent
+                last = self.last.get(source)
+                if last and time.time() - last.get("time", 0) < self.PRIOR_MAX_AGE:
+                    prior = last
+            pose = self.localizer.localize(image, K, prior=prior)
+        else:
+            pose = self.localizer.localize(image, K)
         out = pose.to_dict()
         out.update(source=source, map=self.active, seconds=round(time.time() - t0, 2), time=time.time())
         if pose.ok:
@@ -513,6 +534,12 @@ class RobotLink:
                 self.job = {"state": "building relocalization map", "name": name}
                 from .reloc_map import build
                 build(out_dir)
+                try:  # the learned-feature memory, where torch / kornia / open3d are installed
+                    from .memory import build as build_memory
+                    self.job = {"state": "building relocalization memory", "name": name}
+                    build_memory(out_dir)
+                except ImportError as e:
+                    sys.stderr.write(f"[robot_link] no relocalization memory ({e}): SIFT map only\n")
                 self.activate(out_dir.name)
                 self.job = {"state": "done", "name": name, "map": out_dir.name}
             except Exception as e:  # report to the app instead of dying silently
@@ -628,7 +655,14 @@ def make_handler(link: RobotLink):
                         except (TypeError, KeyError, ValueError):
                             return self._json(400, {"ok": False, "reason": "send intrinsics as X-Fx, X-Fy, X-Cx, X-Cy headers"})
                         K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1.0]])
-                    return self._json(200, link.localize(source, image, K))
+                    prior = None  # optional: the caller's own estimate, e.g. odometry (x, y, yaw in the map frame)
+                    if "x" in q and "y" in q:
+                        try:
+                            prior = {"x": float(q["x"][0]), "y": float(q["y"][0]), "z": float(q.get("z", ["1.4"])[0]),
+                                     "yaw_deg": float(q.get("yaw", ["0"])[0]), "pitch_deg": 0.0}
+                        except ValueError:
+                            return self._json(400, {"ok": False, "reason": "x, y, z, yaw must be numbers"})
+                    return self._json(200, link.localize(source, image, K, prior))
                 if u.path == "/upload":
                     name = SAFE_NAME.sub("_", self.headers.get("X-Capture-Name") or "capture").strip("._") or "capture"
                     link.captures.mkdir(parents=True, exist_ok=True)

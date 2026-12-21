@@ -125,6 +125,57 @@ class RobotLinkTests(unittest.TestCase):
             col = (p.x + 2.35) / 0.05
             self.assertAlmostEqual(p.grid_px[0], col, delta=0.2)
 
+    def test_memory_localizer_with_and_without_prior(self):
+        """robot_link/memory.py: learned features, 3D points by ray casting into the map's mesh,
+        references picked by appearance (first fix) or by a pose prior (later fixes)."""
+        try:
+            import kornia  # noqa: F401
+            import open3d  # noqa: F401
+            import torch  # noqa: F401
+        except ImportError as e:
+            self.skipTest(f"needs torch, kornia and open3d ({e})")
+        sys.path.insert(0, str(HERE.parent / "recon"))
+        from synthetic_room import BOXES, ROOM
+        from tsdf import write_mesh_ply
+        from robot_link.memory import MemoryLocalizer, build
+
+        def box(lo, hi, inward=False):  # 12 triangles of an axis-aligned box, scene frame
+            lo, hi = np.array(lo, float), np.array(hi, float)
+            V = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+            F = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1],
+                          [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+            return V, (F[:, ::-1] if inward else F)
+        Vs, Fs, n = [], [], 0
+        for lo, hi, inward in [(ROOM[0], ROOM[1], True)] + [(b[0], b[1], False) for b in BOXES]:
+            V, F = box(lo, hi, inward)
+            Vs.append(V @ SCENE_TO_MAP.T)
+            Fs.append(F + n)
+            n += len(V)
+        V = np.concatenate(Vs).astype(np.float32)
+        write_mesh_ply(self.out / "robot" / "mesh_metric.ply", V, np.concatenate(Fs),
+                       np.full((len(V), 3), 128, np.uint8))
+        build(self.out, verbose=False)
+        mem = MemoryLocalizer(self.out)
+        modes = []
+        for i, (img, C, yaw) in enumerate(self.queries):
+            first = mem.localize(img, QK)                       # no prior: appearance search
+            self.assertTrue(first.ok, f"query {i}, no prior: {first.reason}")
+            self.assertLess(np.linalg.norm(np.array([first.x, first.y, first.z]) - C), 0.05)
+            prior = {"x": C[0] + 0.3, "y": C[1] - 0.2, "z": C[2], "yaw_deg": yaw + 10, "pitch_deg": 0.0}
+            p = mem.localize(img, QK, prior=prior)              # with a rough prior
+            self.assertTrue(p.ok, f"query {i}, with prior: {p.reason}")
+            modes.append(p.reason)
+            # this room reuses one procedural texture on several surfaces: for query 0 the prior
+            # steers the search to a look-alike copy and the gate must catch the wrong fix
+            err = np.linalg.norm(np.array([p.x, p.y, p.z]) - C)
+            self.assertLess(err, 0.05, f"query {i}: {err * 100:.1f} cm off")
+            dyaw = (p.yaw_deg - yaw + 180) % 360 - 180
+            self.assertLess(abs(dyaw), 2.0, f"query {i}: heading {dyaw:.1f} deg off")
+        self.assertTrue(any(m.startswith("ok (pose prior)") for m in modes), modes)
+        self.assertTrue(any("rejected" in m for m in modes), modes)
+        noise = (np.random.default_rng(0).random((QH, QW, 3)) * 255).astype(np.uint8)
+        self.assertFalse(mem.localize(noise, QK).ok)
+
     def test_rejects_images_from_somewhere_else(self):
         rng = np.random.default_rng(0)
         noise = (rng.random((QH, QW, 3)) * 255).astype(np.uint8)

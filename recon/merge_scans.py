@@ -101,6 +101,10 @@ def main():
                          "stretch where that scan's own solve drifted; 'all' keeps everything")
     ap.add_argument("--phone-height", type=float, default=1.4)
     ap.add_argument("--reuse-joint", action="store_true", help="skip the joint SfM if already done")
+    ap.add_argument("--cameras-only", action="store_true",
+                    help="stop after aligning the scans: write every scan's cameras in one frame "
+                         "(dense/cameras.json, names <A|B|...>_<frame>) and skip the fusion. Used as "
+                         "ground truth when testing relocalization across walks")
     a = ap.parse_args()
     assert len(a.scan) == len(a.cross), "one --cross per --scan"
     t0 = time.time()
@@ -135,6 +139,13 @@ def main():
         raise SystemExit("[merge] scans did not link up (cross-scan matches too weak); "
                          "widen the --cross ranges to frames that really see the same place")
     views = align_and_load(a, tags, caches, rec, img_dir)
+    if a.cameras_only:
+        (out / "dense").mkdir(exist_ok=True)
+        (out / "dense" / "cameras.json").write_text(json.dumps(
+            [{"name": v.name, "R": v.R.tolist(), "t": v.t.tolist(), "C": v.C.tolist()}
+             for v in sorted(views, key=lambda v: v.name)]))
+        print(f"[merge] cameras of {len(views)} frames -> {out / 'dense' / 'cameras.json'}")
+        return
     fuse_and_map(a, out, views, t0)
 
 
