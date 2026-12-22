@@ -163,7 +163,7 @@ struct StudioView: View {
                 note("Photo views need Brush. Download it from github.com/ArthurBrussee/brush/releases and leave it in Downloads.")
             }
             if studio.physics.state == "open" {
-                note("In the physics window: arrow keys walk \(studio.robot?.name ?? "Pioneer"), drag turns the view, scroll zooms, Backspace starts over.")
+                note("In the physics window: W A S D or the arrow keys walk \(studio.robot?.name ?? "Pioneer"), drag turns the view, scroll zooms, Backspace starts over.")
             }
             if let m = studio.physics.error { Text(m).font(.callout).foregroundStyle(Look.bad).textSelection(.enabled) }
             if let m = studio.message { Text(m).font(.callout).foregroundStyle(Look.bad) }

@@ -1,6 +1,6 @@
 """Walk Pioneer around a scanned room under physics and push the furniture.
 
-    mjpython play.py <scene_dir>                       # arrow keys walk and turn, , and . step sideways
+    mjpython play.py <scene_dir>                       # WASD or the arrow keys walk and turn, Q and E step sideways
     python   play.py <scene_dir> --film push.mp4       # no window: Pioneer walks up to something heavy and pushes it
 
 scene_dir comes from build_snapped_scene.py; only objects made with --objects can move. In the window, drag turns the view,
@@ -283,25 +283,94 @@ def options(opt):
     opt.geomgroup[:] = 0; opt.geomgroup[1] = opt.geomgroup[2] = 1
 
 
-def play(g, seconds=0):
+# what each key does, by macOS key code and by the viewer's own code: forward, side, turn
+KEYS = {(126, 265): (1, 0, 0), (13, 87): (1, 0, 0), (125, 264): (-1, 0, 0), (1, 83): (-1, 0, 0),         # up W, down S
+        (123, 263): (0, 0, 1), (0, 65): (0, 0, 1), (124, 262): (0, 0, -1), (2, 68): (0, 0, -1),          # left A, right D
+        (43, 44): (0, 1, 0), (12, 81): (0, 1, 0), (47, 46): (0, -1, 0), (14, 69): (0, -1, 0)}            # , Q and . E
+SPEED = np.array([0.9, 0.6, 1.8])
+HELP = ("Walk\nTurn\nStep sideways\nLook around\nStart over", "W S or up down\nA D or left right\nQ E\ndrag, scroll\nBackspace")
+
+
+class Keys:
+    """Which way the held keys push. Without key-hold (not a Mac, or macOS won't tell), each key release is one short step."""
+    def __init__(self, held):
+        self.held, self.works, self.until, self.nudge = held, False, 0.0, np.zeros(3)
+
+    def released(self, code):
+        for (_, k), way in KEYS.items():
+            if k == code and not self.works:
+                self.until, self.nudge = time.time() + 0.4, np.array(way, float)
+
+    def way(self):
+        w = sum((np.array(way, float) for (k, _), way in KEYS.items() if self.held and self.held(k)), np.zeros(3))
+        self.works = self.works or bool(w.any())
+        if not self.works and time.time() < self.until:
+            w = self.nudge
+        return np.clip(w, -1, 1) * SPEED
+
+
+def clear_view(g, elevation=-28, distance=4.2):
+    """The camera angle (degrees) with the least furniture between it and Pioneer, from behind if that is as good."""
+    m, d = g.m, g.d
+    x, y, yaw = g.at
+    group = np.array([0, 1, 1, 0, 0, 0], np.uint8)
+    see_through = [i for i in range(m.ngeom) if (m.geom(i).name or "").startswith("wall_")]
+    kept = m.geom_group[see_through].copy(); m.geom_group[see_through] = 5
+    mine, best = m.body("pioneer").id, None
+    hit = np.zeros(1, np.int32)
+    for off in range(-180, 180, 15):
+        az, el = math.radians(math.degrees(yaw) - 25 + off), math.radians(elevation)
+        back = -np.array([math.cos(az) * math.cos(el), math.sin(az) * math.cos(el), math.sin(el)])     # towards the camera
+        across, blocked = np.array([-math.sin(az), math.cos(az), 0]), 0
+        for z in (0.3, 0.9, 1.5):
+            for w in (-0.5, 0, 0.5):
+                t = mujoco.mj_ray(m, d, np.array([x, y, z]) + across * w, back, group, 1, mine, hit)
+                blocked += 0 <= t < distance
+        score = blocked + abs(off) / 90
+        if best is None or score < best[0]:
+            best = (score, math.degrees(az))
+    m.geom_group[see_through] = kept
+    return best[1]
+
+
+class Walls:
+    """Hides the walls between the camera and Pioneer; the far ones stay."""
+    def __init__(self, m):
+        self.m = m
+        self.ids = np.array([i for i in range(m.ngeom) if (m.geom(i).name or "").startswith("wall_")], int)
+
+    def update(self, d, at, azimuth):
+        if len(self.ids):
+            a = math.radians(azimuth)
+            near = (d.geom_xpos[self.ids, :2] - at) @ [-math.cos(a), -math.sin(a)] > 0
+            self.m.geom_rgba[self.ids, 3] = np.where(near, 0.0, 0.5)
+
+
+def play(g, seconds=0, held=None):
     import mujoco.viewer
-    held = key_poller()
-    if held is None:
-        print("arrow keys are only read on a Mac: Pioneer stands still here", flush=True)
-        held = lambda _: 0
-    with mujoco.viewer.launch_passive(g.m, g.d, show_left_ui=False, show_right_ui=False) as v:
-        options(v.opt)
-        x, y, yaw = g.at
-        v.cam.lookat[:] = [x, y, 0.9]; v.cam.distance = 4.2; v.cam.azimuth = math.degrees(yaw) - 25; v.cam.elevation = -28
+    keys, walls = Keys(held or key_poller()), Walls(g.m)
+    with mujoco.viewer.launch_passive(g.m, g.d, key_callback=keys.released, show_left_ui=False, show_right_ui=False) as v:
+        with v.lock():
+            options(v.opt)
+            x, y, _ = g.at
+            v.cam.lookat[:] = [x, y, 0.9]; v.cam.distance = 4.2; v.cam.azimuth = clear_view(g); v.cam.elevation = -28
+        v.set_texts((None, mujoco.mjtGridPos.mjGRID_BOTTOMLEFT, *HELP))
+        v.sync()
+        looks = [(o, k, np.array(getattr(o, k)).copy()) for o, k in ((v.opt, "flags"), (v.user_scn, "flags"), (v.opt, "geomgroup"))]
+        frame, label = v.opt.frame, v.opt.label
         print("ready", flush=True)
         t0 = last = time.time()
         while v.is_running() and (not seconds or time.time() - t0 < seconds):
             now = time.time(); dt = min(0.05, max(1 / 120, now - last)); last = now
-            fwd = 0.9 * (held(126) - held(125)); side = 0.6 * (held(43) - held(47)); turn = 1.8 * (held(123) - held(124))
+            fwd, side, turn = keys.way()
             with v.lock():
                 g.step(fwd, side, turn, dt)
                 if fwd or side or turn:                          # follows Pioneer; the angle stays yours
                     v.cam.lookat[:2] += (np.array(g.at[:2]) - v.cam.lookat[:2]) * (1 - math.exp(-dt / 0.25))
+                walls.update(g.d, g.at[:2], v.cam.azimuth)
+                for o, k, was in looks:                          # letters are the viewer's display switches (W is wireframe): undo them
+                    getattr(o, k)[:] = was
+                v.opt.frame, v.opt.label = frame, label
             v.sync()
             time.sleep(max(0, 1 / 60 - (time.time() - now)))
 
@@ -311,10 +380,12 @@ def film(g, path, seconds, fps=30):
     r = mujoco.Renderer(g.m, 720, 1280, max_geom=20000)
     opt = mujoco.MjvOption(); options(opt)
     out = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (1280, 720))
-    cam = mujoco.MjvCamera(); cam.distance = 4.2; cam.elevation = -28; cam.azimuth = math.degrees(g.at[2]) - 40
+    cam = mujoco.MjvCamera(); cam.distance = 4.2; cam.elevation = -28; cam.azimuth = clear_view(g)
+    walls = Walls(g.m)
     for _ in range(int(seconds * fps)):
         g.step(0.7, 0, 0, 1 / fps)
         cam.lookat[:] = [*g.at[:2], 0.8]
+        walls.update(g.d, g.at[:2], cam.azimuth)
         r.update_scene(g.d, camera=cam, scene_option=opt)
         out.write(r.render()[..., ::-1])
     out.release()

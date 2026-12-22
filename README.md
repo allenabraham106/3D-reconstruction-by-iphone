@@ -284,7 +284,7 @@ python -m robot_link.server --maps out        # the same thing in Terminal (--no
 python -m robot_link.photo out/basement       # one map's photo view
 ```
 
-**Physics** on a scan opens it as a MuJoCo room with Pioneer inside: the arrow keys walk it around, walls stop it, and it pushes the couch, the table or a pillow out of the way. The first click makes the room (it finds the furniture in your photos and gives each piece its own shape and weight); after that it opens right away. The very first time, it also installs MuJoCo and the furniture finder (ultralytics, AGPL-3.0) into `.venv` and downloads about 700 MB of weights. Pioneer slides on its feet with an animated walk; it doesn't balance. In Terminal: `python -m robot_link.physics out/basement --open`.
+**Physics** on a scan opens it as a MuJoCo room with Pioneer inside: W A S D or the arrow keys walk it around, walls stop it, and it pushes the couch, the table or a pillow out of the way. The first click makes the room (it finds the furniture in your photos and gives each piece its own shape and weight); after that it opens right away. The very first time, it also installs MuJoCo and the furniture finder (ultralytics, AGPL-3.0) into `.venv` and downloads about 700 MB of weights. Pioneer slides on its feet with an animated walk; it doesn't balance. In Terminal: `python -m robot_link.physics out/basement --open`.
 
 ## Robot link: localize the robot in the phone's map (`robot_link/`)
 

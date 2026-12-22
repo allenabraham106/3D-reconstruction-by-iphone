@@ -80,7 +80,7 @@ mjpython $S/view_scene.py $O/scene         # macOS needs mjpython; `python -m mu
 ## 4. Push things around
 
 ```bash
-mjpython $S/play.py $O/scene_objects                     # arrow keys walk Pioneer (, and . step sideways); it pushes what is in the way
+mjpython $S/play.py $O/scene_objects                     # W A S D or arrow keys walk Pioneer (Q and E step sideways); it pushes what is in the way
 python   $S/play.py $O/scene_objects --film push.mp4     # no window: a clip of it pushing something heavy
 ```
 
@@ -126,7 +126,7 @@ so the script adds 90 degrees to make yaw 0 face +x. It stays off the scan's obs
 | `scene_utils.py` | helpers for it: mesh cleanup and decimation, the flat-colour-per-face OBJ writer, the occupancy-map reader |
 | `scene_info.py` | a scene's centre, size and an inside-the-room test (from `footprint.npz`) |
 | `check_scene.py`, `render_preview.py`, `view_scene.py` | physics check, preview renders, 3D viewer |
-| `play.py` | Pioneer under your arrow keys, pushing furniture |
+| `play.py` | Pioneer under your keys (W A S D), pushing furniture |
 | `walk_camera.py`, `place_humanoid.py` | the camera walker and the humanoid placer |
 
 ## Known limits

@@ -184,15 +184,16 @@ struct RobotStage: NSViewRepresentable {
         disc.geometry?.firstMaterial?.diffuse.contents = NSColor.systemBlue.withAlphaComponent(0.22)
         disc.position.y = -0.004
         let path = NSBezierPath()
-        path.move(to: NSPoint(x: h * 0.42, y: 0))
-        path.line(to: NSPoint(x: h * 0.30, y: h * 0.08))
-        path.line(to: NSPoint(x: h * 0.30, y: -h * 0.08))
+        path.move(to: NSPoint(x: h * 0.25, y: 0))
+        path.line(to: NSPoint(x: h * 0.15, y: h * 0.07))
+        path.line(to: NSPoint(x: h * 0.15, y: -h * 0.07))
         path.close()
         let tip = SCNNode(geometry: SCNShape(path: path, extrusionDepth: 0.002))
         tip.geometry?.firstMaterial?.lightingModel = .constant
         tip.geometry?.firstMaterial?.diffuse.contents = NSColor.systemBlue
         tip.geometry?.firstMaterial?.isDoubleSided = true
         tip.eulerAngles.x = -.pi / 2
+        tip.position.y = 0.005
         disc.addChildNode(tip)
         return disc
     }

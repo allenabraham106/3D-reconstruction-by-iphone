@@ -203,6 +203,14 @@ class SimMujocoTests(unittest.TestCase):
         self.assertLess(g.at[0], 2.0)
         v = g.d.geom_xpos[[i for i in range(g.m.ngeom) if g.m.geom_group[i] == 1]]
         self.assertTrue(-0.1 < v[:, 2].min() and v[:, 2].max() < 1.8, "Pioneer keeps standing on the floor")
+        down = set()
+        k = play.Keys(lambda code: code in down)
+        k.released(87)
+        self.assertGreater(k.way()[0], 0, "one step per key when holding can't be seen")
+        down.update({13, 0})                                                   # W and A on a Mac
+        self.assertEqual(k.way().tolist(), [0.9, 0, 1.8])
+        down.clear(); k.released(87)
+        self.assertEqual(k.way().tolist(), [0, 0, 0], "stops as soon as the keys are up")
         x, y, yaw = play.Game(scene).at                                        # picks its own start, clear of the table
         self.assertGreater(max(TABLE[0] - x, x - TABLE[1], TABLE[2] - y, y - TABLE[3]), 0.2)
 
