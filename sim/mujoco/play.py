@@ -309,6 +309,24 @@ class Keys:
         return np.clip(w, -1, 1) * SPEED
 
 
+def free_letters():
+    """Takes the letter keys away from the viewer's display switches (W is wireframe, A draws a skeleton), which would blink with
+    every step. The viewer reads its shortcuts from two tables in the MuJoCo library when it opens. True if they were cleared."""
+    import ctypes
+    try:
+        folder = Path(mujoco.__file__).parent
+        lib = ctypes.CDLL(str(next(f for f in sorted(folder.rglob("libmujoco*")) if f.is_file() and f.suffix != ".a")))
+        for name, n in (("mjVISSTRING", int(mujoco.mjtVisFlag.mjNVISFLAG)), ("mjRNDSTRING", int(mujoco.mjtRndFlag.mjNRNDFLAG))):
+            table = (ctypes.c_char_p * 3 * n).in_dll(lib, name)      # name, on by default, shortcut
+            if any(len(row[2] or b"") > 1 or row[1] not in (b"0", b"1") for row in table):
+                return False                                       # not the layout we know: leave it alone
+            for row in table:
+                row[2] = b""
+        return True
+    except (OSError, ValueError, StopIteration, AttributeError):
+        return False
+
+
 def clear_view(g, elevation=-28, distance=4.2):
     """The camera angle (degrees) with the least furniture between it and Pioneer, from behind if that is as good."""
     m, d = g.m, g.d
@@ -349,6 +367,7 @@ class Walls:
 def play(g, seconds=0, held=None):
     import mujoco.viewer
     keys, walls = Keys(held or key_poller()), Walls(g.m)
+    free_letters()
     with mujoco.viewer.launch_passive(g.m, g.d, key_callback=keys.released, show_left_ui=False, show_right_ui=False) as v:
         with v.lock():
             options(v.opt)
@@ -368,7 +387,7 @@ def play(g, seconds=0, held=None):
                 if fwd or side or turn:                          # follows Pioneer; the angle stays yours
                     v.cam.lookat[:2] += (np.array(g.at[:2]) - v.cam.lookat[:2]) * (1 - math.exp(-dt / 0.25))
                 walls.update(g.d, g.at[:2], v.cam.azimuth)
-                for o, k, was in looks:                          # letters are the viewer's display switches (W is wireframe): undo them
+                for o, k, was in looks:                          # if free_letters couldn't: undo what the letters switched
                     getattr(o, k)[:] = was
                 v.opt.frame, v.opt.label = frame, label
             v.sync()

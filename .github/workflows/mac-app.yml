@@ -42,6 +42,7 @@ jobs:
           PY
           # GitHub's Macs are virtual and have no OpenGL to draw a window with: getting as far as asking for one is enough
           python sim/mujoco/play.py --help > /dev/null
+          python -c "import sys; sys.path.insert(0, 'sim/mujoco'); import play; assert play.free_letters(), 'W A S D still flick the display switches'"
           (mjpython sim/mujoco/play.py room/mujoco/scene_objects --seconds 5 2>&1 || true) | tee play.log
           grep -q "things to push" play.log
           grep -qE "^ready|Failed to find a suitable pixel format" play.log
