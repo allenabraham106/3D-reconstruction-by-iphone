@@ -5,9 +5,7 @@ import simd
 /// "Follow me": one localization fix ties ARKit's own tracking to the robot map, then the phone's
 /// position and heading in the map update every frame without asking the server again.
 ///
-/// ARKit and the map are both gravity-aligned, so the tie is a turn about the vertical plus an
-/// offset. We work in "map-like" ARKit coordinates: (x, -z) across the floor and y up, the same
-/// swap the 3D view uses. A quiet re-fix every few seconds removes ARKit's slow drift.
+/// A quiet re-fix every few seconds removes ARKit's slow drift; `MapTie` decides which fixes to believe.
 @MainActor
 final class PhoneFollow: ObservableObject {
     /// Where the phone is in the robot map: metres, z up, yaw = view direction CCW from +x (radians).
@@ -24,14 +22,18 @@ final class PhoneFollow: ObservableObject {
     @Published private(set) var walked: Float = 0
     @Published private(set) var lastFixAge: TimeInterval = 0
 
-    private struct Tie { var theta: Float; var t: SIMD2<Float>; var dz: Float }
-    private var tie: Tie?
+    private var tie = MapTie()
+    private var lastAR: (pose: MapTie.Pose, time: TimeInterval)?
+    /// What became of the last fix, for the robot link's follow log.
+    private var lastOutcome = ""
     private var loop: Task<Void, Never>?
     private var lastFix = Date.distantPast
     private var lastXY: SIMD2<Float>?
     private var lastYaw: Float = 0
     private weak var capture: CaptureManager?
     private var refixing = false
+    /// How often ARKit's world has jumped; a photo from before a jump is no use after it.
+    private var slips = 0
 
     /// Fixes the phone once, then keeps the pose live until `stop()`.
     func start(robot: RobotLink, url: String, capture: CaptureManager) async {
@@ -45,12 +47,23 @@ final class PhoneFollow: ObservableObject {
             capture.pauseSession()
             return
         }
-        guard let fix = await robot.localizePhone(url, snapshot: grab.snap), fix.ok else {
+        let before = pose
+        guard let fix = await robot.localizePhone(url, snapshot: grab.snap, fresh: true), fix.ok else {
             capture.pauseSession()
             isFollowing = false
             return
         }
-        setTie(fix: fix, at: grab.transform)
+        tie = MapTie()
+        lastAR = nil
+        pose = nil
+        take(fix, at: grab.transform)
+        guard pose != nil else {   // the photo was matched to the wrong place
+            robot.error = "That view was hard to place. Point the phone at furniture or shelves and try again."
+            capture.pauseSession()
+            isFollowing = false
+            pose = before
+            return
+        }
         walked = 0
         lastXY = nil
         isFollowing = true
@@ -62,7 +75,8 @@ final class PhoneFollow: ObservableObject {
         stopLoop()
         if isFollowing { capture?.pauseSession() }
         isFollowing = false
-        tie = nil
+        tie = MapTie()
+        lastAR = nil
     }
 
     /// Forgets the last pose too (another map was loaded).
@@ -76,54 +90,67 @@ final class PhoneFollow: ObservableObject {
         refixing = false
         while !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(66))   // ~15 Hz is plenty for the map
-            guard let capture, let frame = capture.session.currentFrame, let tie else { continue }
-            if let p = mapPose(frame.camera.transform, tie) {
-                if let last = lastXY { walked += simd_distance(last, SIMD2(p.x, p.y)) }
-                lastXY = SIMD2(p.x, p.y)
-                pose = p
+            guard let capture, let frame = capture.session.currentFrame else { continue }
+            let ar = arPose(frame.camera.transform)
+            // Faster than anyone walks: ARKit's world moved, not the phone. Stay put and look again.
+            if let last = lastAR, let shown = pose, frame.timestamp > last.time {
+                let limit = 0.3 + 4 * Float(min(frame.timestamp - last.time, 1))
+                if simd_distance(last.pose.xy, ar.xy) > limit {
+                    slips += 1
+                    tie.slipped(now: ar, shown: MapTie.Pose(xy: SIMD2(shown.x, shown.y), z: shown.z, yaw: shown.yaw, pitch: shown.pitch))
+                }
+            }
+            lastAR = (ar, frame.timestamp)
+            if let p = tie.place(ar) {
+                let xy = p.xy
+                if let last = lastXY, simd_distance(last, xy) < 0.5 { walked += simd_distance(last, xy) }
+                lastXY = xy
+                pose = MapPose(x: xy.x, y: xy.y, z: p.z, yaw: p.yaw, pitch: p.pitch)
             }
             lastFixAge = Date().timeIntervalSince(lastFix)
-            // Quiet re-fix against drift: tracking good, phone not swinging around, every ~6 s.
-            if !refixing, lastFixAge > 6, case .normal = frame.camera.trackingState,
-               let snap = capture.snapshotForLocalization() {
+            // Quiet re-fix against drift: every ~5 s, or right away while the position rests on one photo or is in doubt.
+            if !refixing, lastFixAge > (tie.needsFix ? 1 : 5), case .normal = frame.camera.trackingState,
+               heading(frame.camera.transform) != nil {
                 refixing = true
                 let transform = frame.camera.transform
+                // In doubt, ask for an answer that doesn't lean on the previous one.
+                let fresh = tie.needsFix, note = followNote(), slip = slips
                 Task { [weak self] in
-                    if let fix = await robot.localizePhone(url, snapshot: snap, quiet: true), fix.ok, fix.inliers >= 40 {
-                        self?.refine(fix: fix, at: transform)
-                    } else {
-                        self?.lastFix = Date().addingTimeInterval(-3)   // try again in ~3 s
-                    }
-                    self?.refixing = false
+                    let snap = await capture.localizationSnapshot(of: frame)
+                    var fix: RobotLink.Pose?
+                    if let snap { fix = await robot.localizePhone(url, snapshot: snap, quiet: true, fresh: fresh, note: note) }
+                    guard let self else { return }
+                    self.refixing = false
+                    guard self.isFollowing, self.slips == slip else { return }
+                    self.lastFix = Date()
+                    if let fix, fix.ok, fix.inliers >= 40 { self.take(fix, at: transform) } else { self.lastOutcome = "none" }
                 }
             }
         }
     }
 
-    /// Accepts a re-fix unless it jumps implausibly far from where tracking says we are.
-    private func refine(fix: RobotLink.Pose, at transform: simd_float4x4) {
-        guard let tie, let now = mapPose(transform, tie) else { setTie(fix: fix, at: transform); return }
-        let jump = simd_distance(SIMD2(now.x, now.y), SIMD2(Float(fix.x), Float(fix.y)))
-        if jump < 1.5 { setTie(fix: fix, at: transform) } else { lastFix = Date() }
-    }
-
-    private func setTie(fix: RobotLink.Pose, at T: simd_float4x4) {
-        let a = SIMD3(T.columns.3.x, T.columns.3.y, T.columns.3.z)
-        let yawAR = heading(T) ?? 0
-        let theta = Float(fix.yaw_deg) * .pi / 180 - yawAR
-        let p2 = SIMD2(a.x, -a.z)
-        let t = SIMD2(Float(fix.x), Float(fix.y)) - rotate(p2, theta)
-        tie = Tie(theta: theta, t: t, dz: Float(fix.z) - a.y)
+    private func take(_ fix: RobotLink.Pose, at T: simd_float4x4) {
+        let ar = arPose(T), rad = Float.pi / 180
+        let map = MapTie.Pose(xy: SIMD2(Float(fix.x), Float(fix.y)), z: Float(fix.z), yaw: Float(fix.yaw_deg) * rad,
+                              pitch: fix.pitch_deg.map { Float($0) * rad } ?? ar.pitch)
+        lastOutcome = tie.add(MapTie.Fix(ar: ar, map: map, inliers: fix.inliers, time: Date().timeIntervalSinceReferenceDate)).rawValue
         lastFix = Date()
-        if let tie, let p = mapPose(T, tie) { pose = p }
+        if pose == nil, let p = tie.place(ar) {
+            pose = MapPose(x: p.xy.x, y: p.xy.y, z: p.z, yaw: p.yaw, pitch: p.pitch)
+        }
     }
 
-    private func mapPose(_ T: simd_float4x4, _ tie: Tie) -> MapPose? {
-        let a = SIMD3(T.columns.3.x, T.columns.3.y, T.columns.3.z)
-        let xy = rotate(SIMD2(a.x, -a.z), tie.theta) + tie.t
-        if let h = heading(T) { lastYaw = h + tie.theta }
-        return MapPose(x: xy.x, y: xy.y, z: a.y + tie.dz, yaw: lastYaw,
-                       pitch: asin(min(1, max(-1, -T.columns.2.y))))
+    /// Where the phone thinks it is and what it made of the last fix; the robot link keeps it next to the new fix.
+    private func followNote() -> String {
+        guard let p = pose else { return "" }
+        return String(format: "%.2f,%.2f,%.2f,%.1f,%d,%@", p.x, p.y, p.z, p.yaw * 180 / .pi, tie.support, lastOutcome)
+    }
+
+    /// ARKit's camera pose in "map-like" axes: (x, -z) across the floor, y up.
+    private func arPose(_ T: simd_float4x4) -> MapTie.Pose {
+        if let h = heading(T) { lastYaw = h }
+        return MapTie.Pose(xy: SIMD2(T.columns.3.x, -T.columns.3.z), z: T.columns.3.y, yaw: lastYaw,
+                           pitch: asin(min(1, max(-1, -T.columns.2.y))))
     }
 
     /// Heading of the camera's view direction across the floor, or nil when it points almost
@@ -133,9 +160,5 @@ final class PhoneFollow: ObservableObject {
         let f2 = SIMD2(f.x, -f.z)
         guard simd_length(f2) > 0.25 else { return nil }
         return atan2(f2.y, f2.x)
-    }
-
-    private func rotate(_ v: SIMD2<Float>, _ a: Float) -> SIMD2<Float> {
-        SIMD2(cos(a) * v.x - sin(a) * v.y, sin(a) * v.x + cos(a) * v.y)
     }
 }

@@ -96,6 +96,38 @@ struct FreeSpace {
         }
         return nil
     }
+
+    /// Where someone standing at `from` ends up heading for `p`: `p` if it's free, else the spot closest to it
+    /// that can be walked to from here. The nearest free floor alone could be on the far side of a couch.
+    func step(from: SIMD2<Float>?, toward p: SIMD2<Float>, reach: Float = 1.0) -> SIMD2<Float>? {
+        let res = Float(grid.resolution), ox = Float(grid.origin[0]), oy = Float(grid.origin[1]), w = grid.width
+        func cell(_ q: SIMD2<Float>) -> Int? {
+            let c = Int(((q.x - ox) / res).rounded(.down)), r = grid.height - 1 - Int(((q.y - oy) / res).rounded(.down))
+            return r >= 0 && r < grid.height && c >= 0 && c < w ? r * w + c : nil
+        }
+        func center(_ i: Int) -> SIMD2<Float> {
+            SIMD2(ox + (Float(i % w) + 0.5) * res, oy + (Float(grid.height - 1 - i / w) + 0.5) * res)
+        }
+        if let i = cell(p), ok[i] { return p }
+        guard let from, simd_distance(from, p) < 2, let start = nearestFree(from, reach: 0.15).flatMap(cell), ok[start] else {
+            return nearestFree(p, reach: reach)
+        }
+        let limit = simd_distance(from, p) + 0.5       // no long way round
+        var seen = Set([start]), queue = [start], next = 0
+        var best = start, bestDistance = simd_distance(center(start), p)
+        while next < queue.count {
+            let i = queue[next]
+            next += 1
+            let d = simd_distance(center(i), p)
+            if d < bestDistance { (best, bestDistance) = (i, d) }
+            let c = i % w
+            for (j, inside) in [(i - 1, c > 0), (i + 1, c < w - 1), (i - w, i >= w), (i + w, i + w < ok.count)]
+            where inside && ok[j] && simd_distance(center(j), from) < limit && seen.insert(j).inserted {
+                queue.append(j)
+            }
+        }
+        return bestDistance <= reach ? center(best) : nil
+    }
 }
 
 /// One-shot camera moves, triggered from the round buttons.
@@ -273,7 +305,8 @@ struct Map3DView: UIViewRepresentable {
             // The phone is held ~0.3 m in front of the body: stand Pioneer where the person is.
             var spot = SIMD2(you.x, you.y) - 0.3 * SIMD2(cos(you.yaw), sin(you.yaw))
             if let free {
-                if let ok = free.nearestFree(spot) { spot = ok }
+                let from = robotNode.isHidden ? nil : SIMD2(robotNode.position.x, -robotNode.position.z)
+                if let ok = free.step(from: from, toward: spot) { spot = ok }
                 else if !robotNode.isHidden { spot = SIMD2(robotNode.position.x, -robotNode.position.z) }  // stay put
             }
             let target = SCNVector3(spot.x, 0, -spot.y)

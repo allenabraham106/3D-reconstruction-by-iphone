@@ -285,6 +285,20 @@ final class CaptureManager: NSObject, ObservableObject, ARSessionDelegate {
         return (data, K[0][0], K[1][1], K[2][0], K[2][1])
     }
 
+    /// The same for a frame already in hand, compressed off the main thread so the map keeps moving.
+    @MainActor
+    func localizationSnapshot(of frame: ARFrame) async -> (jpeg: Data, fx: Float, fy: Float, cx: Float, cy: Float)? {
+        let K = frame.camera.intrinsics
+        let image = CIImage(cvPixelBuffer: frame.capturedImage)
+        let context = snapshotContext
+        let data = await Task.detached(priority: .userInitiated) { () -> Data? in
+            let key = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+            return context.jpegRepresentation(of: image, colorSpace: space, options: [key: 0.85])
+        }.value
+        return data.map { ($0, K[0][0], K[1][1], K[2][0], K[2][1]) }
+    }
+
     private lazy var snapshotContext = CIContext()
 
     /// Starts the camera, lets exposure and focus settle, and returns one frame for localization.

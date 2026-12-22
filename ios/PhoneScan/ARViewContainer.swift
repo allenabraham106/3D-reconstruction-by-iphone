@@ -13,6 +13,7 @@ struct ARViewContainer: UIViewRepresentable {
         view.session = session
         view.renderOptions.insert(.disableMotionBlur)
         view.renderOptions.insert(.disableDepthOfField)
+        view.renderOptions.formUnion([.disableCameraGrain, .disableGroundingShadows, .disablePersonOcclusion, .disableFaceMesh])
         applyDebugOptions(view)
         return view
     }

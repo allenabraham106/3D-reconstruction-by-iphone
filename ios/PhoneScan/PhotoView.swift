@@ -58,7 +58,7 @@ struct PhotoView: UIViewRepresentable {
         view.depthStencilPixelFormat = .invalid
         view.framebufferOnly = false             // the robot is drawn through an sRGB view of it
         (view.layer as? CAMetalLayer)?.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
-        view.contentScaleFactor = min(2, UIScreen.main.scale)
+        view.contentScaleFactor = Coordinator.sharpness[0]
         view.preferredFramesPerSecond = 60
         view.backgroundColor = .black
         view.isAccessibilityElement = true
@@ -181,6 +181,12 @@ struct PhotoView: UIViewRepresentable {
         private var lastChange = CACurrentMediaTime()
         private var lastDraw = CACurrentMediaTime()
         private let sorts = SortClock()
+        /// Pixels per point: fewer when the phone can't keep up (Low Power Mode, a warm phone), which matters
+        /// more for smooth walking than sharpness does.
+        static let sharpness: [CGFloat] = [2, 1.6, 1.3, 1]
+        private var sharpnessStep = 0
+        private var gpuTime = 0.0                        // seconds per frame, smoothed
+        private var lastSharpness = CACurrentMediaTime()
         private var drawnSort: CFTimeInterval = 0        // when the order used by the last frame began being sorted
 
         func attach(to view: MTKView) {
@@ -301,7 +307,8 @@ struct PhotoView: UIViewRepresentable {
             if !tour.isEmpty { return tourBody }
             if let you {                                // the phone is held ~0.3 m in front of the person
                 let p = SIMD2(you.x, you.y) - 0.3 * SIMD2(cos(you.yaw), sin(you.yaw))
-                guard let ok = clearSpot(near: p, reach: 1) else { return body }
+                guard let free else { return (p, you.yaw) }
+                guard let ok = free.step(from: body?.p, toward: p) else { return body }
                 return (ok, you.yaw)
             }
             if let r = robot, r.ok { return (SIMD2(Float(r.x), Float(r.y)), Float(r.yaw_deg) * .pi / 180) }
@@ -533,7 +540,27 @@ struct PhotoView: UIViewRepresentable {
                 buffer.present(drawable)
                 drawn = eye
             }
+            buffer.addCompletedHandler { [weak self] done in
+                let took = done.gpuEndTime - done.gpuStartTime
+                Task { @MainActor in self?.pace(took) }
+            }
             buffer.commit()
+        }
+
+        /// Keeps drawing under about 20 ms a frame by trading sharpness.
+        private func pace(_ took: Double) {
+            guard took > 0, took < 1 else { return }
+            gpuTime += (took - gpuTime) * 0.1
+            let now = CACurrentMediaTime(), since = now - lastSharpness
+            var step = sharpnessStep
+            if gpuTime > 0.020, since > 1, step < Self.sharpness.count - 1 { step += 1 }
+            else if gpuTime < 0.007, since > 6, step > 0 { step -= 1 }
+            guard step != sharpnessStep else { return }
+            let ratio = Double(Self.sharpness[step] / Self.sharpness[sharpnessStep])
+            sharpnessStep = step
+            gpuTime *= ratio * ratio
+            lastSharpness = now
+            view?.contentScaleFactor = Self.sharpness[step]
         }
     }
 }

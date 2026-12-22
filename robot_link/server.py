@@ -32,6 +32,8 @@ The app connects to http://<robot>:8770 and can:
                                  runs run.py --arkit, builds the relocalization map, then trains the photo
                                  view (robot_link.photo; --no-photo to skip); /status "job" has each step's progress
     POST /photo?map=X            make the photo view of a map that has none, or carry on with it
+    (a phone that follows itself sends X-Follow, where it thinks it is: kept with the fix in
+                                 out/<map>/robot/follow.jsonl, to see afterwards who was wrong)
     GET  /scans                  every map with what it has, and the address to type into the app
 
 Any humanoid works: pass --robot-urdf (plus --robot-forward if it doesn't face +x, as REP-103
@@ -418,14 +420,14 @@ class RobotLink:
     PRIOR_MAX_AGE = 30.0  # s: how long a previous fix is trusted as the next one's prior
 
     def localize(self, source: str, image: np.ndarray | None = None, K: np.ndarray | None = None,
-                 prior: dict | None = None) -> dict:
+                 prior: dict | None = None, fresh: bool = False) -> dict:
         if self.localizer is None:
             return {"ok": False, "reason": "no map loaded yet: send a scan from the app first"}
         if image is None:
             image, K = self.camera.grab()
         t0 = time.time()
         if hasattr(self.localizer, "_pose_retrieve"):  # MemoryLocalizer takes a pose prior
-            if prior is None:  # the previous fix from the same camera, if recent
+            if prior is None and not fresh:  # the previous fix from the same camera, if recent
                 last = self.last.get(source)
                 if last and time.time() - last.get("time", 0) < self.PRIOR_MAX_AGE:
                     prior = last
@@ -439,6 +441,22 @@ class RobotLink:
             if source == "robot" and self.publisher:
                 self.publisher.publish(pose)
         return out
+
+    def log_follow(self, fix: dict, note: str) -> None:
+        """One line per re-fix: where the phone thought it was, and where the photo says it is."""
+        try:
+            v = note.split(",")
+            row = {"time": round(fix.get("time", time.time()), 1), "phone": [float(a) for a in v[:4]],
+                   "support": int(v[4]), "last": v[5][:12], "ok": fix["ok"],
+                   "fix": [round(fix.get(k, 0.0), 2) for k in ("x", "y", "z", "yaw_deg", "pitch_deg")],
+                   "inliers": fix.get("inliers", 0), "seconds": fix.get("seconds")}
+            path = self.maps_root / self.active / "robot" / "follow.jsonl"
+            if path.exists() and path.stat().st_size > 2_000_000:
+                path.unlink()
+            with path.open("a") as f:
+                f.write(json.dumps(row) + "\n")
+        except (ValueError, IndexError, TypeError, OSError):
+            pass  # a log, never a reason to fail a fix
 
     def occupancy_png(self, style: str = "color") -> bytes:
         if not self.active:
@@ -864,7 +882,10 @@ def make_handler(link: RobotLink):
                                      "yaw_deg": float(q.get("yaw", ["0"])[0]), "pitch_deg": 0.0}
                         except ValueError:
                             return self._json(400, {"ok": False, "reason": "x, y, z, yaw must be numbers"})
-                    return self._json(200, link.localize(source, image, K, prior))
+                    out = link.localize(source, image, K, prior, fresh=q.get("fresh", ["0"])[0] == "1")
+                    if self.headers.get("X-Follow"):
+                        link.log_follow(out, self.headers["X-Follow"])
+                    return self._json(200, out)
                 if u.path == "/upload":
                     name = SAFE_NAME.sub("_", self.headers.get("X-Capture-Name") or "capture").strip("._") or "capture"
                     link.captures.mkdir(parents=True, exist_ok=True)

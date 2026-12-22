@@ -25,6 +25,8 @@ final class RobotLink: ObservableObject {
         let y: Double
         let z: Double
         let yaw_deg: Double
+        /// + looking up, degrees; nil from an older robot link.
+        let pitch_deg: Double?
         let inliers: Int
         let matches: Int
         let grid_px: [Double]?
@@ -232,22 +234,24 @@ final class RobotLink: ObservableObject {
 
     /// Sends the phone's current camera view to the robot link and localizes the phone.
     /// `quiet` (the follow-me re-fixes) shows no busy state or errors and skips the status refresh.
+    /// `fresh` asks for an answer that doesn't start from the previous one; `note` goes into the follow log.
     @discardableResult
     func localizePhone(_ urlString: String, snapshot: (jpeg: Data, fx: Float, fy: Float, cx: Float, cy: Float),
-                       quiet: Bool = false) async -> Pose? {
-        let headers = ["Content-Type": "image/jpeg",
+                       quiet: Bool = false, fresh: Bool = false, note: String = "") async -> Pose? {
+        var headers = ["Content-Type": "image/jpeg",
                        "X-Fx": "\(snapshot.fx)", "X-Fy": "\(snapshot.fy)",
                        "X-Cx": "\(snapshot.cx)", "X-Cy": "\(snapshot.cy)"]
-        return await localize(urlString, source: "phone", body: snapshot.jpeg, headers: headers, quiet: quiet)
+        if !note.isEmpty { headers["X-Follow"] = note }
+        return await localize(urlString, source: "phone", body: snapshot.jpeg, headers: headers, quiet: quiet, fresh: fresh)
     }
 
     @discardableResult
     private func localize(_ urlString: String, source: String, body: Data?, headers: [String: String],
-                          quiet: Bool = false) async -> Pose? {
+                          quiet: Bool = false, fresh: Bool = false) async -> Pose? {
         guard let url = base(urlString),
               var comps = URLComponents(url: url.appendingPathComponent("localize"), resolvingAgainstBaseURL: false)
         else { return nil }
-        comps.queryItems = [URLQueryItem(name: "source", value: source)]
+        comps.queryItems = [URLQueryItem(name: "source", value: source)] + (fresh ? [URLQueryItem(name: "fresh", value: "1")] : [])
         guard let target = comps.url else { return nil }
         if !quiet { busy = source == "robot" ? "Localizing robot…" : "Localizing phone…" }
         defer { if !quiet { busy = nil } }
