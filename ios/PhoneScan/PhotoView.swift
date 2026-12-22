@@ -500,9 +500,10 @@ struct PhotoView: UIViewRepresentable {
                 tilt = min(1.5, max(0.5, tilt + Float(d.y) * 0.006))
                 return
             }
-            if takeHand() {
-                hand?.turn += Float(d.x) * 0.008
-                hand?.tilt = min(1.5, max(-0.3, (hand?.tilt ?? 0) + Float(d.y) * 0.006))
+            if takeHand(), var h = hand {
+                h.turn += Float(d.x) * 0.008
+                h.tilt = min(1.5, max(-0.3, h.tilt + Float(d.y) * 0.006))
+                hand = h
                 return
             }
             guard !following else { return }
@@ -519,8 +520,9 @@ struct PhotoView: UIViewRepresentable {
                 g.scale = 1
                 return
             }
-            if takeHand() {
-                hand?.distance = min(9, max(1, (hand?.distance ?? 2.2) / Float(max(g.scale, 0.1))))
+            if takeHand(), var h = hand {
+                h.distance = min(9, max(1, h.distance / Float(max(g.scale, 0.1))))
+                hand = h
                 g.scale = 1
                 return
             }
