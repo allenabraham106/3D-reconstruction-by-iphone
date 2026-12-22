@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Convert a humanoid's URDF into the Pioneer Home app's articulated robot model.
 
-Works for any URDF with mesh visuals (STL / OBJ / DAE / GLB). The bundled model is the Pioneer
+Works for any URDF whose visuals are meshes (STL / OBJ / DAE / GLB) or boxes, cylinders and spheres. The bundled model is the Pioneer
 (WATonomous/pioneer_humanoid); other teams point robot_link at their own URDF and the app shows
 their robot instead. Keeps every link and joint (so the app can move the legs, arms and fingers),
 decimates the CAD meshes to a size a phone renders smoothly, and merges each link's visuals by colour.
@@ -9,7 +9,7 @@ decimates the CAD meshes to a size a phone renders smoothly, and merges each lin
 The app animates walking with a few named roles (hip pitch, knee, ankle pitch, shoulder pitch,
 finger curl). They are found from common joint names (`left_hip_pitch_joint`, `Knee_L`, `r_mcp`, ...);
 pass --gait roles.json to set them by hand. --forward says which URDF axis the robot faces:
-REP-103 robots face +x (the default); the Pioneer faces -y.
+REP-103 robots face +x (the default); the Pioneer faces -y. "auto" works it out from the left and right hips.
 
     python3 tools/urdf_to_app_model.py my_robot.urdf my_robot.robot --name "Atlas" --forward +x
 
@@ -145,6 +145,40 @@ def resolve_mesh(ref: str, urdf_dir: Path) -> Path:
     raise FileNotFoundError(f"mesh {ref!r} not found near {urdf_dir}")
 
 
+def visual_mesh(vis, urdf_dir: Path) -> trimesh.Trimesh | None:
+    """The mesh of one <visual>, in its own frame."""
+    g = vis.find("geometry")
+    if g is None or not len(g):
+        return None
+    el = g[0]
+    if el.tag == "mesh":
+        m = trimesh.load(resolve_mesh(el.get("filename"), urdf_dir), force="mesh", process=True)
+        m.apply_scale([float(s) for s in el.get("scale", "1 1 1").split()])
+        return m
+    if el.tag == "box":
+        return trimesh.creation.box([float(s) for s in el.get("size").split()])
+    if el.tag in ("cylinder", "capsule"):
+        make = trimesh.creation.cylinder if el.tag == "cylinder" else trimesh.creation.capsule
+        return make(radius=float(el.get("radius")), height=float(el.get("length")))
+    if el.tag == "sphere":
+        return trimesh.creation.icosphere(subdivisions=2, radius=float(el.get("radius")))
+    return None
+
+
+def face_from_hips(gait: dict, links: dict, fk) -> list[int]:
+    """Forward, from where the left and right legs (else arms) hang: left x up."""
+    child = {L["joint"]["name"]: n for n, L in links.items() if L["joint"]}
+    for role in ("hip_pitch", "knee", "ankle_pitch", "shoulder_pitch", "elbow"):
+        g = gait.get(role) or {}
+        if len(g) == 2:
+            d = fk(child[g["left"]])[:2, 3] - fk(child[g["right"]])[:2, 3]
+            if np.linalg.norm(d) > 0.02:
+                f = np.array([d[1], -d[0]])
+                k = int(np.argmax(np.abs(f)))
+                return [int(np.sign(f[k])) if i == k else 0 for i in range(2)]
+    return [1, 0]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("urdf", type=Path)
@@ -152,7 +186,7 @@ def main() -> None:
     ap.add_argument("--triangles", type=int, default=90_000, help="total triangle budget")
     ap.add_argument("--glb", type=Path, default=None, help="also write a posed preview .glb")
     ap.add_argument("--name", default=None, help="robot name shown in the app (default: URDF robot name)")
-    ap.add_argument("--forward", default="+x", choices=sorted(FORWARD), help="URDF axis the robot faces")
+    ap.add_argument("--forward", default="+x", choices=[*sorted(FORWARD), "auto"], help="URDF axis the robot faces")
     ap.add_argument("--gait", type=Path, default=None, help="JSON overriding detected roles")
     ap.add_argument("--source", default=None, help="credit line stored in the model")
     a = ap.parse_args()
@@ -168,7 +202,15 @@ def convert(urdf: Path, out: Path, triangles: int = 90_000, glb: Path | None = N
 
     # ROS's URDF parser tolerates things strict XML doesn't (e.g. "--" inside comments), so drop comments first
     text = re.sub(r"<!--.*?-->", "", a.urdf.read_text(errors="replace"), flags=re.S)
-    root = ET.fromstring(text)
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as e:
+        raise ValueError(f"{a.urdf.name} isn't valid XML: {e}") from e
+    if root.tag != "robot":
+        raise ValueError(f"{a.urdf.name} isn't a URDF (it starts with <{root.tag}>, not <robot>)")
+    if "xacro:" in text:
+        raise ValueError(f"{a.urdf.name} is a xacro file. Turn it into a URDF first: xacro {a.urdf.name} > robot.urdf")
+    shared = {m.get("name"): c for m in root.findall("material") if (c := m.find("color")) is not None}
     base = a.urdf.parent
 
     # ---- load every visual, in its link frame
@@ -178,17 +220,18 @@ def convert(urdf: Path, out: Path, triangles: int = 90_000, glb: Path | None = N
         name = link.get("name")
         links[name] = {"name": name, "parent": None, "joint": None, "parts": []}
         for vis in link.findall("visual"):
-            mesh_el = vis.find("geometry/mesh")
-            if mesh_el is None:
+            m = visual_mesh(vis, base)
+            if m is None or not len(m.faces):
                 continue
-            m = trimesh.load(resolve_mesh(mesh_el.get("filename"), base), force="mesh", process=True)
-            scale = [float(s) for s in mesh_el.get("scale", "1 1 1").split()]
-            m.apply_scale(scale)
             m.apply_transform(T(*origin_of(vis)))
             c = vis.find("material/color")
+            if c is None and vis.find("material") is not None:      # a colour defined once and used by name
+                c = shared.get(vis.find("material").get("name"))
             rgba = [float(v) for v in c.get("rgba").split()] if c is not None else [0.8, 0.8, 0.8, 1.0]
             raw.append((name, tuple(round(v, 3) for v in rgba), m))
 
+    if not raw:
+        raise ValueError(f"{a.urdf.name} has no shapes to show (no <visual> parts)")
     total = sum(len(m.faces) for _, _, m in raw)
     keep = min(1.0, a.triangles / max(total, 1))
     log(f"[urdf] {len(links)} links, {len(raw)} meshes, {total:,} triangles -> keep {keep:.1%}")
@@ -286,7 +329,7 @@ def convert(urdf: Path, out: Path, triangles: int = 90_000, glb: Path | None = N
         + f"; {len(gait['curl'])} finger joints" + (f"  (missing {missing}: legs won't animate; pass --gait)" if missing else ""))
     manifest = {"name": robot_name or root.get("name") or a.urdf.stem,
                 "source": source or a.urdf.name,
-                "forward": FORWARD[forward], "gait": gait,
+                "forward": face_from_hips(gait, links, fk) if forward == "auto" else FORWARD[forward], "gait": gait,
                 "links": [links[n] for n in order], "foot_z": foot_z, "height": height,
                 "vertex_stride": 24, "index_offset": len(vbuf)}
     js = json.dumps(manifest, separators=(",", ":")).encode()

@@ -1,7 +1,13 @@
 import Foundation
 import SceneKit
-import UIKit
 import simd
+#if canImport(UIKit)
+import UIKit
+private typealias PartColor = UIColor
+#else                       // Pioneer Studio, on the Mac, draws the same models
+import AppKit
+private typealias PartColor = NSColor
+#endif
 
 /// An articulated humanoid built from a URDF by tools/urdf_to_app_model.py.
 ///
@@ -155,7 +161,7 @@ final class RobotModel {
         let m = SCNMaterial()
         m.lightingModel = .physicallyBased
         let c = part.color
-        m.diffuse.contents = UIColor(red: CGFloat(c[0]), green: CGFloat(c[1]), blue: CGFloat(c[2]), alpha: CGFloat(c.count > 3 ? c[3] : 1))
+        m.diffuse.contents = PartColor(red: CGFloat(c[0]), green: CGFloat(c[1]), blue: CGFloat(c[2]), alpha: CGFloat(c.count > 3 ? c[3] : 1))
         m.roughness.contents = 0.55
         m.metalness.contents = 0.05
         g.materials = [m]

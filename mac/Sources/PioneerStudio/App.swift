@@ -7,11 +7,11 @@ struct PioneerStudioApp: App {
 
     var body: some Scene {
         Window("Pioneer Studio", id: "main") {
-            ScrollView { StudioView(studio: delegate.studio) }
-                .frame(width: 520)
-                .frame(minHeight: 420, idealHeight: 640)
+            StudioView(studio: delegate.studio)
+                .frame(minWidth: 900, idealWidth: 1000, minHeight: 640, idealHeight: 720)
         }
-        .windowResizability(.contentSize)
+        .windowResizability(.contentMinSize)
+        .defaultSize(width: 1000, height: 720)
     }
 }
 
@@ -25,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let i = args.firstIndex(of: "--picture"), i + 1 < args.count {
             Task {
                 guard await studio.refresh() else { print("no server"); exit(1) }
-                let r = ImageRenderer(content: StudioView(studio: studio))
+                let r = ImageRenderer(content: StudioView(studio: studio, picture: true).frame(width: 1000, height: 760))
                 r.scale = 2
                 guard let tiff = r.nsImage?.tiffRepresentation,
                       let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else { exit(1) }

@@ -8,7 +8,7 @@ scroll zooms, Backspace starts over, and double-clicking an object then Ctrl + r
 
 Pioneer is the phone app's model (--robot: any .robot file from tools/urdf_to_app_model.py). It is a 60 kg body that slides
 over the floor with limited force (--force, newtons): walls stop it, light things move, heavy things move slowly. The legs and
-arms are animated to match the speed. It does not balance and cannot fall: there is no walking controller here.
+arms are animated to match the speed. A robot of another height is scaled from that. It does not balance and cannot fall: there is no walking controller here.
 """
 import argparse
 import json
@@ -66,6 +66,7 @@ class Body:
                       if (j := L.get("joint")) else self.root for L in self.links]
         self.phase = self.amp = self.reach = 0.0
         self.rest = self.fk({})
+        self.scale = min(1.4, max(0.5, (self.man.get("height") or 1.64) / 1.64))
         self.gait = {k: v for k, v in self.man.get("gait", {}).items()}
 
     def add(self, spec, parent):
@@ -105,7 +106,7 @@ class Body:
 
     def pose(self, m, moved, pushing, dt):
         """Moves the legs on by `moved` metres; the arms come up while it is pushing something."""
-        self.phase += moved / STRIDE * math.pi
+        self.phase += moved / (STRIDE * self.scale) * math.pi
         self.amp += (float(abs(moved) > 0.05 * dt) - self.amp) * (1 - math.exp(-dt / 0.15))
         self.reach += (float(pushing) - self.reach) * (1 - math.exp(-dt / 0.2))
         g, a, drop = self.gait, {}, []
@@ -234,13 +235,14 @@ class Game:
             if b.name in things:
                 for g in b.geoms:
                     g.friction = [0.4, 0.005, 0.0001]; g.priority = 1      # feet on carpet or wood, not rubber
+        self.body = Body(robot)
+        k = self.body.scale                                     # a taller robot is wider, heavier and reaches higher
         base = spec.worldbody.add_body(name="pioneer", pos=[x, y, 0], quat=quat([0, 0, 1], yaw), gravcomp=1)
         for n, t, ax in (("px", "SLIDE", [1, 0, 0]), ("py", "SLIDE", [0, 1, 0]), ("pyaw", "HINGE", [0, 0, 1])):
             base.add_joint(name=n, type=getattr(mujoco.mjtJoint, f"mjJNT_{t}"), axis=ax)
         common = dict(group=4, friction=[0.3, 0.005, 0.0001], priority=2)
-        base.add_geom(name="pioneer_body", type=mujoco.mjtGeom.mjGEOM_CAPSULE, fromto=[0, 0, 0.2 + RADIUS, 0, 0, 1.5 - RADIUS], size=[RADIUS, 0, 0], mass=59, **common)
-        base.add_geom(name="pioneer_hands", type=mujoco.mjtGeom.mjGEOM_BOX, pos=[0.28, 0, 0.78], size=[0.07, 0.22, 0.1], mass=1, **common)
-        self.body = Body(robot)
+        base.add_geom(name="pioneer_body", type=mujoco.mjtGeom.mjGEOM_CAPSULE, fromto=[0, 0, 0.2 + RADIUS * k, 0, 0, 1.5 * k - RADIUS * k], size=[RADIUS * k, 0, 0], mass=59 * k ** 3, **common)
+        base.add_geom(name="pioneer_hands", type=mujoco.mjtGeom.mjGEOM_BOX, pos=[0.28 * k, 0, 0.78 * k], size=[0.07 * k, 0.22 * k, 0.1 * k], mass=1, **common)
         self.body.add(spec, base)
         spec.visual.global_.offwidth, spec.visual.global_.offheight = 1280, 720
         self.m = spec.compile(); self.d = mujoco.MjData(self.m)
@@ -265,10 +267,10 @@ class Game:
         before = d.qpos[q:q + 2].copy()
         for _ in range(max(1, round(dt / m.opt.timestep))):
             a = d.qpos[q + 2]; c, s = math.cos(a), math.sin(a)
-            f = 5000 * (np.array([c * fwd - s * side, s * fwd + c * side]) - d.qvel[k:k + 2])
+            f = 5000 * self.body.scale ** 3 * (np.array([c * fwd - s * side, s * fwd + c * side]) - d.qvel[k:k + 2])
             f *= min(1.0, self.force / max(np.linalg.norm(f), 1e-9))
             d.qfrc_applied[k:k + 2] = f
-            d.qfrc_applied[k + 2] = np.clip(400 * (turn - d.qvel[k + 2]), -120, 120)
+            d.qfrc_applied[k + 2] = np.clip(400 * self.body.scale ** 5 * (turn - d.qvel[k + 2]), -120, 120)
             mujoco.mj_step(m, d)
         pairs = d.contact.geom[:d.ncon]
         self.pushing = any((a in self.mine and m.geom_bodyid[b] in self.free) or (b in self.mine and m.geom_bodyid[a] in self.free) for a, b in pairs)

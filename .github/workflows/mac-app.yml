@@ -4,7 +4,7 @@ name: Mac app
 on:
   workflow_dispatch:
   push:
-    paths: ["mac/**", "sim/mujoco/play.py", "robot_link/physics.py", ".github/workflows/mac-app.yml"]
+    paths: ["mac/**", "sim/mujoco/play.py", "robot_link/physics.py", "robot_link/robots.py", "ios/PhoneScan/PioneerModel.swift", ".github/workflows/mac-app.yml"]
 
 jobs:
   build:
@@ -21,7 +21,12 @@ jobs:
         run: |
           nohup python tests/photo_view_room.py 8770 > server.log 2>&1 &
           for i in $(seq 60); do curl -sf http://127.0.0.1:8770/scans && break; sleep 2; done
-          "mac/Pioneer Studio.app/Contents/MacOS/PioneerStudio" --picture window.png
+          app="mac/Pioneer Studio.app/Contents/MacOS/PioneerStudio"
+          "$app" --picture window.png
+          # someone else's robot, added the way the button does it
+          pip install trimesh networkx fast-simplification pycollada
+          curl -sf -X POST -H "X-Pioneer-Studio: 1" "http://127.0.0.1:8770/robots/add?path=$PWD/tests/box_bot.urdf"
+          "$app" --picture window_own.png
       - name: Open the physics room
         run: |
           python -m robot_link.physics --setup          # what the Physics button does the first time
@@ -45,5 +50,6 @@ jobs:
           name: mac-window
           path: |
             window.png
+            window_own.png
             server.log
             play.log

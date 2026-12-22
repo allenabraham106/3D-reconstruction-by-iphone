@@ -1,0 +1,193 @@
+<?xml version="1.0"?>
+<!-- A made-up humanoid without mesh files, for trying "Add your humanoid" in Pioneer Studio. -->
+<robot name="Box Bot">
+  <material name="body"><color rgba="0.93 0.55 0.20 1"/></material>
+  <material name="dark"><color rgba="0.16 0.17 0.20 1"/></material>
+  <link name="base">
+    <visual>
+      <origin xyz="0 0 0.86"/>
+      <geometry><box size="0.16 0.30 0.16"/></geometry>
+      <material name="dark"/>
+    </visual>
+  </link>
+  <link name="chest">
+    <visual>
+      <origin xyz="0 0 0.24"/>
+      <geometry><box size="0.20 0.38 0.42"/></geometry>
+      <material name="body"/>
+    </visual>
+  </link>
+  <joint name="waist_yaw" type="revolute">
+    <parent link="base"/>
+    <child link="chest"/>
+    <origin xyz="0 0 0.95"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-1.5" upper="1.5" effort="50" velocity="5"/>
+  </joint>
+  <link name="head">
+    <visual>
+      <origin xyz="0 0 0.12"/>
+      <geometry><sphere radius="0.12"/></geometry>
+      <material name="body"/>
+    </visual>
+  </link>
+  <joint name="neck_yaw" type="revolute">
+    <parent link="chest"/>
+    <child link="head"/>
+    <origin xyz="0 0 0.50"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-1.5" upper="1.5" effort="50" velocity="5"/>
+  </joint>
+  <link name="visor">
+    <visual>
+      <origin xyz="0 0 0"/>
+      <geometry><box size="0.05 0.16 0.05"/></geometry>
+      <material name="dark"/>
+    </visual>
+  </link>
+  <joint name="visor_mount" type="fixed">
+    <parent link="head"/>
+    <child link="visor"/>
+    <origin xyz="0.10 0 0.13"/>
+  </joint>
+  <link name="left_thigh">
+    <visual>
+      <origin xyz="0 0 -0.19"/>
+      <geometry><cylinder radius="0.06" length="0.36"/></geometry>
+      <material name="body"/>
+    </visual>
+  </link>
+  <joint name="left_hip_pitch_joint" type="revolute">
+    <parent link="base"/>
+    <child link="left_thigh"/>
+    <origin xyz="0 0.1 0.84"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.8" upper="0.6" effort="50" velocity="5"/>
+  </joint>
+  <link name="left_shin">
+    <visual>
+      <origin xyz="0 0 -0.19"/>
+      <geometry><cylinder radius="0.045" length="0.36"/></geometry>
+      <material name="dark"/>
+    </visual>
+  </link>
+  <joint name="left_knee_joint" type="revolute">
+    <parent link="left_thigh"/>
+    <child link="left_shin"/>
+    <origin xyz="0 0 -0.40"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="0" upper="2.3" effort="50" velocity="5"/>
+  </joint>
+  <link name="left_foot">
+    <visual>
+      <origin xyz="0 0 -0.015"/>
+      <geometry><box size="0.24 0.10 0.05"/></geometry>
+      <material name="body"/>
+    </visual>
+  </link>
+  <joint name="left_ankle_pitch_joint" type="revolute">
+    <parent link="left_shin"/>
+    <child link="left_foot"/>
+    <origin xyz="0.03 0 -0.40"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-0.7" upper="0.7" effort="50" velocity="5"/>
+  </joint>
+  <link name="left_upper_arm">
+    <visual>
+      <origin xyz="0 0 -0.14"/>
+      <geometry><cylinder radius="0.045" length="0.28"/></geometry>
+      <material name="body"/>
+    </visual>
+  </link>
+  <joint name="left_shoulder_pitch_joint" type="revolute">
+    <parent link="chest"/>
+    <child link="left_upper_arm"/>
+    <origin xyz="0 0.25 0.40"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.8" upper="1.5" effort="50" velocity="5"/>
+  </joint>
+  <link name="left_forearm">
+    <visual>
+      <origin xyz="0 0 -0.13"/>
+      <geometry><cylinder radius="0.035" length="0.26"/></geometry>
+      <material name="dark"/>
+    </visual>
+  </link>
+  <joint name="left_elbow_joint" type="revolute">
+    <parent link="left_upper_arm"/>
+    <child link="left_forearm"/>
+    <origin xyz="0 0 -0.29"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.2" upper="0" effort="50" velocity="5"/>
+  </joint>
+  <link name="right_thigh">
+    <visual>
+      <origin xyz="0 0 -0.19"/>
+      <geometry><cylinder radius="0.06" length="0.36"/></geometry>
+      <material name="body"/>
+    </visual>
+  </link>
+  <joint name="right_hip_pitch_joint" type="revolute">
+    <parent link="base"/>
+    <child link="right_thigh"/>
+    <origin xyz="0 -0.1 0.84"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.8" upper="0.6" effort="50" velocity="5"/>
+  </joint>
+  <link name="right_shin">
+    <visual>
+      <origin xyz="0 0 -0.19"/>
+      <geometry><cylinder radius="0.045" length="0.36"/></geometry>
+      <material name="dark"/>
+    </visual>
+  </link>
+  <joint name="right_knee_joint" type="revolute">
+    <parent link="right_thigh"/>
+    <child link="right_shin"/>
+    <origin xyz="0 0 -0.40"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="0" upper="2.3" effort="50" velocity="5"/>
+  </joint>
+  <link name="right_foot">
+    <visual>
+      <origin xyz="0 0 -0.015"/>
+      <geometry><box size="0.24 0.10 0.05"/></geometry>
+      <material name="body"/>
+    </visual>
+  </link>
+  <joint name="right_ankle_pitch_joint" type="revolute">
+    <parent link="right_shin"/>
+    <child link="right_foot"/>
+    <origin xyz="0.03 0 -0.40"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-0.7" upper="0.7" effort="50" velocity="5"/>
+  </joint>
+  <link name="right_upper_arm">
+    <visual>
+      <origin xyz="0 0 -0.14"/>
+      <geometry><cylinder radius="0.045" length="0.28"/></geometry>
+      <material name="body"/>
+    </visual>
+  </link>
+  <joint name="right_shoulder_pitch_joint" type="revolute">
+    <parent link="chest"/>
+    <child link="right_upper_arm"/>
+    <origin xyz="0 -0.25 0.40"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.8" upper="1.5" effort="50" velocity="5"/>
+  </joint>
+  <link name="right_forearm">
+    <visual>
+      <origin xyz="0 0 -0.13"/>
+      <geometry><cylinder radius="0.035" length="0.26"/></geometry>
+      <material name="dark"/>
+    </visual>
+  </link>
+  <joint name="right_elbow_joint" type="revolute">
+    <parent link="right_upper_arm"/>
+    <child link="right_forearm"/>
+    <origin xyz="0 0 -0.29"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.2" upper="0" effort="50" velocity="5"/>
+  </joint>
+</robot>

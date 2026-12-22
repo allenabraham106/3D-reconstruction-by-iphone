@@ -96,13 +96,14 @@ def make(out_dir: Path, progress=lambda step, done: None, on_start=lambda _: Non
     return final
 
 
-def viewer_command(out_dir: Path) -> list[str]:
+def viewer_command(out_dir: Path, robot: Path | None = None) -> list[str]:
     python = Path(sys.executable)
     if sys.platform == "darwin":                                    # a Mac only opens MuJoCo's window through mjpython
         python = python.with_name("mjpython")
         if not python.exists():
             raise RuntimeError("MuJoCo's mjpython is missing next to this Python: run python -m robot_link.physics --setup")
-    return [str(python), str(SIM / "play.py"), str(scene_dir(out_dir).resolve())]
+    return [str(python), str(SIM / "play.py"), str(scene_dir(out_dir).resolve()),
+            *(["--robot", str(Path(robot).resolve())] if robot else [])]
 
 
 def main() -> None:

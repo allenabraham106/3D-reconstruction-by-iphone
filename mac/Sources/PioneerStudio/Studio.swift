@@ -26,7 +26,13 @@ final class Studio: ObservableObject {
         let physics: Bool?, can_make_physics: Bool?      // missing from an older server
         var id: String { name }
     }
-    struct Scans: Codable { let address: String, scans: [Scan], brush: Bool }
+    struct Robot: Codable, Identifiable, Equatable {
+        let id: String, name: String, height: Double, joints: Int, walks: Bool, builtin: Bool, version: String
+    }
+    struct Scans: Codable {
+        let address: String, scans: [Scan], brush: Bool
+        let robots: [Robot]?, robot: String?                    // missing from an older server
+    }
 
     enum Server: Equatable { case starting, running, stopped(String) }
 
@@ -36,6 +42,14 @@ final class Studio: ObservableObject {
     @Published private(set) var job = Job(state: "idle")
     @Published private(set) var physics = Physics(state: "closed")
     @Published private(set) var hasBrush = true
+    @Published private(set) var robots: [Robot] = []
+    /// The one in use, here and on the phone.
+    @Published private(set) var robot: Robot?
+    @Published private(set) var robotModel: RobotModel?
+    @Published private(set) var isAddingRobot = false
+    @Published var robotMessage: String?
+    /// Which file `robotModel` was read from: changes with the robot and with every turn.
+    private(set) var robotKey = ""
     @Published var message: String?
 
     private let url: URL
@@ -124,6 +138,10 @@ final class Studio: ObservableObject {
             if let p = status.physics, p != physics { physics = p }
             address = all.address
             hasBrush = all.brush
+            if let list = all.robots, list != robots { robots = list }
+            let now = robots.first { $0.id == all.robot }
+            if now != robot { robot = now }
+            await loadRobot()
             server = .running
             return true
         } catch {
@@ -146,16 +164,57 @@ final class Studio: ObservableObject {
     func openPhysics(_ scan: Scan) async { await post("physics", scan) }
 
     private func post(_ path: String, _ scan: Scan) async {
-        var parts = URLComponents(url: url.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
-        parts.queryItems = [URLQueryItem(name: "map", value: scan.name)]
-        var r = URLRequest(url: parts.url!)
+        message = await send(path, ["map": scan.name])
+        await refresh()
+    }
+
+    /// Asks the server to do something. Returns what went wrong, or nil.
+    private func send(_ path: String, _ query: [String: String], timeout: TimeInterval = 60) async -> String? {
+        guard var parts = URLComponents(url: url.appendingPathComponent(path), resolvingAgainstBaseURL: false) else { return "Bad address." }
+        parts.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
+        parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        guard let target = parts.url else { return "Bad address." }
+        var r = URLRequest(url: target)
         r.httpMethod = "POST"
+        r.timeoutInterval = timeout
+        r.setValue("1", forHTTPHeaderField: "X-Pioneer-Studio")
         struct Reply: Decodable { let ok: Bool; let reason: String? }
         do {
-            let reply = try JSONDecoder().decode(Reply.self, from: try await URLSession.shared.data(for: r).0)
-            message = reply.ok ? nil : reply.reason
-        } catch { message = error.localizedDescription }
+            let (data, _) = try await URLSession.shared.data(for: r)
+            let reply = try JSONDecoder().decode(Reply.self, from: data)
+            return reply.ok ? nil : reply.reason ?? "That didn't work."
+        } catch { return error.localizedDescription }
+    }
+
+    // MARK: Humanoids
+
+    /// Reads a URDF (or a folder or .zip with one) and switches to that robot.
+    func addRobot(_ file: URL) async {
+        guard !isAddingRobot else { return }
+        isAddingRobot = true
+        robotMessage = await send("robots/add", ["path": file.path], timeout: 900)
+        isAddingRobot = false
         await refresh()
+    }
+
+    func useRobot(_ r: Robot) async { await change("use", r) }
+    func turnRobot(_ r: Robot) async { await change("turn", r) }
+    func removeRobot(_ r: Robot) async { await change("remove", r) }
+
+    private func change(_ what: String, _ r: Robot) async {
+        robotMessage = await send("robots/\(what)", ["id": r.id])
+        await refresh()
+    }
+
+    private func loadRobot() async {
+        guard let robot else { return }
+        let key = robot.id + "/" + robot.version
+        guard key != robotKey, var parts = URLComponents(url: url.appendingPathComponent("robots/model"), resolvingAgainstBaseURL: false) else { return }
+        parts.queryItems = [URLQueryItem(name: "id", value: robot.id)]
+        guard let target = parts.url, let (data, _) = try? await URLSession.shared.data(from: target),
+              let model = RobotModel.load(data: data), self.robot == robot else { return }
+        robotKey = key
+        robotModel = model
     }
 
     @Published private(set) var isAdding = false

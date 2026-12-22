@@ -74,6 +74,7 @@ import cv2
 import numpy as np
 
 from .localize import Localizer, Pose
+from .robots import BUILTIN, Robots
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -371,6 +372,7 @@ class RobotLink:
         self.make_photos = make_photos
         self.work = threading.Lock()                 # one scan at a time
         self.children: list[subprocess.Popen] = []
+        self.robots = Robots(self.maps_root / "_robots")
         self.window: dict = {"state": "closed"}      # the physics room on this computer's screen
         ready = self.available_maps()
         if ready:
@@ -713,6 +715,15 @@ class RobotLink:
                     self._fail(e, name)
         threading.Thread(target=run, daemon=True).start()
 
+    def use_robot(self, id: str, remember: bool = True) -> None:
+        """Shows this humanoid, here and on the phone, which fetches a new model when its id changes."""
+        path = self.robots.path(id)
+        if remember:
+            self.robots.select(id)
+        self.robot_model = None if id == BUILTIN else path      # the phone has the Pioneer already
+        self.robot_info = _model_info(path) if self.robot_model else None
+        self.name = self.robot_info["name"] if self.robot_info else "Pioneer"
+
     def add_physics(self, name: str) -> None:
         """Make a map's MuJoCo room, with the furniture as things that move, then open it."""
         from . import physics
@@ -749,7 +760,7 @@ class RobotLink:
         def run():
             tail, code, opened = "", 1, False
             try:
-                p = subprocess.Popen(physics.viewer_command(self.maps_root / name), cwd=ROOT, stdout=subprocess.PIPE,
+                p = subprocess.Popen(physics.viewer_command(self.maps_root / name, self.robot_model), cwd=ROOT, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, text=True, errors="replace")
                 self.children.append(p)
                 for line in p.stdout:
@@ -828,6 +839,10 @@ def make_handler(link: RobotLink):
         def _json(self, code: int, obj) -> None:
             self._send(code, json.dumps(obj).encode(), "application/json")
 
+        def _from_studio(self) -> bool:
+            """These open windows, read files and install things here. The header keeps web pages out: a browser won't send it."""
+            return self.client_address[0] in ("127.0.0.1", "::1") and self.headers.get("X-Pioneer-Studio") == "1"
+
         def _body(self) -> bytes:
             n = int(self.headers.get("Content-Length") or 0)
             return self.rfile.read(n) if n > 0 else b""
@@ -871,13 +886,15 @@ def make_handler(link: RobotLink):
                     return self._json(200, link.status())
                 if u.path == "/scans":
                     from .photo import find_brush
-                    return self._json(200, {"address": lan_address(self.server.server_address[1]), "scans": link.scans(), "brush": find_brush() is not None})
+                    return self._json(200, {"address": lan_address(self.server.server_address[1]), "scans": link.scans(), "robots": link.robots.list(), "robot": link.robots.active(), "brush": find_brush() is not None})
                 if u.path == "/maps":
                     return self._json(200, {"maps": link.available_maps(), "active": link.active})
                 if u.path == "/map/info":
                     return self._json(200, {"map": link.active, "grid": link.localizer.grid if link.localizer else None})
                 if u.path == "/map/occupancy.png":
                     return self._send(200, link.occupancy_png(parse_qs(u.query).get("style", ["color"])[0]), "image/png")
+                if u.path == "/robots/model":
+                    return self._send(200, link.robots.path(parse_qs(u.query).get("id", [""])[0]).read_bytes(), "application/octet-stream")
                 if u.path == "/robot/model":
                     if not link.robot_model:
                         return self._json(404, {"ok": False, "reason": "no robot model configured: the app uses its Pioneer"})
@@ -917,9 +934,29 @@ def make_handler(link: RobotLink):
                         return self._json(409, {"ok": False, "reason": "still working on another scan"})
                     link.add_photo_view(name)
                     return self._json(200, {"ok": True, "map": name})
+                if u.path.startswith("/robots/"):
+                    if not self._from_studio():
+                        return self._json(403, {"ok": False, "reason": "only from Pioneer Studio on this computer"})
+                    id, what = q.get("id", [""])[0], u.path[len("/robots/"):]
+                    try:
+                        if what == "add":
+                            id = link.robots.add(Path(q["path"][0]))
+                            link.use_robot(id)
+                        elif what == "use":
+                            link.use_robot(id)
+                        elif what in ("turn", "remove"):
+                            getattr(link.robots, what)(id)
+                            link.use_robot(link.robots.active())
+                        else:
+                            return self._json(404, {"ok": False, "reason": "unknown path"})
+                    except Exception as e:               # the reason goes on the person's screen
+                        sys.stderr.write(f"[robot_link] robots/{what}: {e!r}\n")
+                        return self._json(400, {"ok": False, "reason": str(e.args[0]) if isinstance(e, (ValueError, KeyError)) and e.args
+                                                else f"That robot couldn't be read ({e})."})
+                    return self._json(200, {"ok": True, "id": id})
                 if u.path == "/physics":                     # make the MuJoCo room if there is none, and open it
-                    if self.client_address[0] not in ("127.0.0.1", "::1"):     # it opens a window here, and may install things
-                        return self._json(403, {"ok": False, "reason": "only from this computer"})
+                    if not self._from_studio():
+                        return self._json(403, {"ok": False, "reason": "only from Pioneer Studio on this computer"})
                     name = q.get("map", [link.active or ""])[0]
                     if name not in link.available_maps():
                         return self._json(404, {"ok": False, "reason": f"no map named {name!r}"})
@@ -1018,6 +1055,8 @@ def main() -> None:
         model = prepare_robot_model(a.robot_urdf, a.maps / "_robots", a.robot_forward, a.robot_gait, a.name)
     name = a.name or (_model_info(model)["name"] if model else None) or "Pioneer"
     link = RobotLink(a.maps, name, cam, pub, a.captures, model, not a.no_photo)
+    if not model and not a.name and link.robots.active() != BUILTIN:       # the one chosen in Pioneer Studio last time
+        link.use_robot(link.robots.active(), remember=False)
     atexit.register(link.stop_children)
     if sys.platform == "darwin":  # a Mac that dozes off drops the phone, and stops a scan half way
         subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])

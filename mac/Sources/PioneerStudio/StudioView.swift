@@ -4,10 +4,21 @@ import UniformTypeIdentifiers
 
 struct StudioView: View {
     @ObservedObject var studio: Studio
+    /// Drawn once into an image, where scrolling and live 3D views don't show.
+    var picture = false
     @State private var copied = false
     @State private var choosing = false
 
     var body: some View {
+        HStack(spacing: 0) {
+            RobotPanel(studio: studio, picture: picture).frame(width: 380)
+            Divider()
+            if picture { work } else { ScrollView { work } }
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var work: some View {
         VStack(alignment: .leading, spacing: 22) {
             header
             if case .stopped(let why) = studio.server {
@@ -19,16 +30,52 @@ struct StudioView: View {
             }
             if let steps = studio.job.steps, studio.isWorking || studio.job.error != nil { progress(steps) }
             if !studio.isWorking, studio.job.error == nil, let done { finished(done) }
-            scans
+            if studio.scans.isEmpty, !studio.isWorking { firstSteps } else { scans }
             Spacer(minLength: 0)
         }
         .padding(28)
-        .frame(width: 520, alignment: .topLeading)
-        .frame(minHeight: 560, alignment: .topLeading)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(maxWidth: .infinity, alignment: .topLeading)
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.zip]) { result in
             if case .success(let file) = result { Task { await studio.add(file) } }
         }
+    }
+
+    /// What to do before there is anything to list.
+    private var firstSteps: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("Get started").font(.title3.weight(.semibold))
+            step(1, "Pick your humanoid", "Use Pioneer, or add your own robot's URDF on the left. Your phone shows the same one.")
+            step(2, "Connect your phone", "Open Pioneer Home and enter the address above in the Robot tab.")
+            step(3, "Scan a room", "Walk around it with your phone, then tap Send scan. This Mac builds the map and the photo view.")
+            addScan
+            if let m = studio.message { Text(m).font(.callout).foregroundStyle(.red) }
+        }
+    }
+
+    private func step(_ n: Int, _ title: String, _ text: String) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            Text("\(n)").font(.callout.weight(.semibold)).frame(width: 26, height: 26)
+                .background(Color.accentColor.opacity(0.18), in: Circle())
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).fontWeight(.medium)
+                Text(text).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var addScan: some View {
+        Button(studio.isAdding ? "Adding…" : "Add a scan…") { choosing = true }
+            .help("A scan's .zip, saved or AirDropped from Pioneer Home")
+            .disabled(studio.isAdding || studio.isWorking || studio.server != .running)
+    }
+
+    /// Scans are named by the moment they were made: "2026-12-22_09-11-03" reads better as a date.
+    static func title(_ name: String) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        guard name.count == 19, let t = f.date(from: name) else { return name }
+        return "Scan from " + t.formatted(date: .abbreviated, time: .shortened)
     }
 
     private var header: some View {
@@ -65,7 +112,7 @@ struct StudioView: View {
             HStack(spacing: 10) {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).font(.title2)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(studio.job.name ?? "Your scan") is ready").font(.headline)
+                    Text("\(studio.job.name.map(Self.title) ?? "Your scan") is ready").font(.headline)
                     Text("It took \(time).").font(.callout).foregroundStyle(.secondary)
                 }
             }
@@ -75,7 +122,7 @@ struct StudioView: View {
     private func progress(_ steps: [Studio.Step]) -> some View {
         Card {
             HStack {
-                Text(studio.job.name ?? "Scan").font(.headline)
+                Text(studio.job.name.map(Self.title) ?? "Scan").font(.headline)
                 Spacer()
                 if studio.isWorking, let t = studio.job.started {
                     TimelineView(.periodic(from: .now, by: 1)) { now in
@@ -99,12 +146,10 @@ struct StudioView: View {
             HStack {
                 Text("Your scans").font(.title3.weight(.semibold))
                 Spacer()
-                Button(studio.isAdding ? "Adding…" : "Add a scan…") { choosing = true }
-                    .help("A scan's .zip, saved or AirDropped from Pioneer Home")
-                    .disabled(studio.isAdding || studio.isWorking || studio.server != .running)
+                addScan
             }
             if studio.scans.isEmpty {
-                Text("None yet. Scan a room with Pioneer Home, then tap Send scan.").foregroundStyle(.secondary)
+                Text("Your first one is on its way.").foregroundStyle(.secondary)
             }
             ForEach(studio.scans) { row($0) }
             if !studio.hasBrush {
@@ -112,7 +157,7 @@ struct StudioView: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             if studio.physics.state == "open" {
-                Text("In the physics window: arrow keys walk Pioneer, drag turns the view, scroll zooms, Backspace starts over.")
+                Text("In the physics window: arrow keys walk \(studio.robot?.name ?? "Pioneer"), drag turns the view, scroll zooms, Backspace starts over.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             if let m = studio.physics.error { Text(m).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
@@ -124,7 +169,7 @@ struct StudioView: View {
     private func row(_ scan: Studio.Scan) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(scan.name).fontWeight(.medium)
+                Text(Self.title(scan.name)).fontWeight(.medium).help(scan.name)
                 Text(detail(scan)).font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
@@ -144,7 +189,7 @@ struct StudioView: View {
         let made = scan.physics == true, now = studio.physics
         let opening = now.state == "opening" && now.map == scan.name
         return Button(opening ? "Opening…" : "Physics") { Task { await studio.openPhysics(scan) } }
-            .help(made ? "Walk Pioneer around this room and push the furniture"
+            .help(made ? "Walk your humanoid around this room and push the furniture"
                   : "Turns this scan into a MuJoCo room with furniture that moves")
             .disabled(now.state != "closed" || (!made && studio.isWorking))
     }

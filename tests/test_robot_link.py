@@ -270,6 +270,75 @@ class RobotLinkTests(unittest.TestCase):
         bare = server.RobotLink(self.root, "Pioneer", server.Camera(), None, self.root / "captures")
         self.assertIsNone(bare.status()["robot"])
 
+    def test_choosing_a_humanoid(self):
+        """Pioneer Studio's robot panel: add a URDF, turn it, go back to Pioneer; the choice survives a restart."""
+        import urllib.parse
+        import zipfile
+        from robot_link.robots import read_manifest
+        root = Path(tempfile.mkdtemp())
+
+        def part(n, shape, z=0.0):
+            return (f'<link name="{n}"><visual><origin xyz="0 0 {z}"/><geometry>{shape}</geometry><material name="paint"/></visual></link>')
+
+        def joint(n, a, b, xyz, lo, hi):
+            return (f'<joint name="{n}" type="revolute"><parent link="{a}"/><child link="{b}"/><origin xyz="{xyz}"/><axis xyz="1 0 0"/>'
+                    f'<limit lower="{lo}" upper="{hi}" effort="1" velocity="1"/></joint>')
+        # no mesh files, a colour used by name, and facing -y: its left leg is at +x
+        text = '<robot name="Box Bot"><material name="paint"><color rgba="0.1 0.6 0.3 1"/></material>' + part("base", '<box size="0.4 0.2 0.5"/>', 1.1)
+        for side, x in (("left", 0.1), ("right", -0.1)):
+            text += part(f"{side}_thigh", '<cylinder radius="0.05" length="0.4"/>', -0.2) + part(f"{side}_shin", '<sphere radius="0.06"/>', -0.34)
+            text += joint(f"{side}_hip_pitch", "base", f"{side}_thigh", f"{x} 0 0.8", -1.5, 0.5) + joint(f"{side}_knee", f"{side}_thigh", f"{side}_shin", "0 0 -0.4", 0, 2)
+        with zipfile.ZipFile(root / "box.zip", "w") as z:
+            z.writestr("box_bot/robot.urdf", text + "</robot>")
+        (root / "arm.urdf.xacro").write_text("<robot/>")
+        (root / "lost.urdf").write_text('<robot name="lost"><link name="a"><visual><geometry><mesh filename="package://x/gone.stl"/></geometry></visual></link></robot>')
+        (root / "page.urdf").write_text("<html></html>")
+        link = server.RobotLink(root / "maps", "Pioneer", server.Camera(), None, root / "captures")
+        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(link))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{httpd.server_port}"
+
+        def post(what, headers={"X-Pioneer-Studio": "1"}, **q):
+            try:
+                r = urllib.request.urlopen(urllib.request.Request(f"{base}/robots/{what}?{urllib.parse.urlencode(q)}", method="POST", headers=headers))
+                return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+        get = lambda p: urllib.request.urlopen(f"{base}/{p}").read()
+        try:
+            self.assertEqual(post("add", {}, path=root / "box.zip")[0], 403)      # a web page can't do this
+            code, r = post("add", path=root / "box.zip")
+            self.assertEqual((code, r["id"]), (200, "Box_Bot"), r)
+            s = json.loads(get("scans"))
+            self.assertEqual([(b["id"], b["builtin"]) for b in s["robots"]], [("pioneer", True), ("Box_Bot", False)])
+            self.assertEqual((s["robot"], s["robots"][1]["name"], s["robots"][1]["joints"], s["robots"][1]["walks"]), ("Box_Bot", "Box Bot", 4, True))
+            self.assertAlmostEqual(s["robots"][1]["height"], 1.35, delta=0.02)
+            st = json.loads(get("status"))
+            self.assertEqual((st["name"], st["robot"]["name"]), ("Box Bot", "Box Bot"))          # what the phone sees
+            self.assertEqual(get("robot/model"), get("robots/model?id=Box_Bot"))
+            self.assertEqual(get("robots/model?id=pioneer")[:4], b"PRBT")
+            m, _ = read_manifest(root / "maps" / "_robots" / "Box_Bot.robot")
+            self.assertEqual(m["forward"], [0, -1])
+            self.assertEqual(m["links"][0]["parts"][0]["color"], [0.1, 0.6, 0.3, 1.0])
+            self.assertEqual(post("turn", id="Box_Bot")[0], 200)
+            self.assertEqual(read_manifest(root / "maps" / "_robots" / "Box_Bot.robot")[0]["forward"], [-1, 0])
+            self.assertNotEqual(json.loads(get("status"))["robot"]["id"], st["robot"]["id"])       # so the phone fetches it again
+            for path, why in ((root / "lost.urdf", "gone.stl"), (root / "page.urdf", "isn't a URDF"), (root / "box.txt", "isn't there")):
+                code, r = post("add", path=path)
+                self.assertEqual(code, 400)
+                self.assertIn(why, r["reason"])
+            for bad in ("../active", "nobody"):
+                self.assertEqual(post("use", id=bad)[0], 400)
+            self.assertEqual(server.RobotLink(root / "maps", "Pioneer", server.Camera(), None, root / "c").robots.active(), "Box_Bot")
+            post("use", id="pioneer")
+            self.assertIsNone(json.loads(get("status"))["robot"])
+            self.assertEqual(post("remove", id="pioneer")[0], 400)
+            self.assertEqual(post("remove", id="Box_Bot")[0], 200)
+            self.assertEqual(len(json.loads(get("scans"))["robots"]), 1)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
     def test_live_camera_stream(self):
         img, _, _ = self.queries[0]
         path = self.root / "live_cam.jpg"
@@ -537,7 +606,7 @@ o = Path(sys.argv[2]); o.mkdir(parents=True); (o / "scene.xml").touch(); (o / "f
 
         def press(name="den"):
             url = f"http://127.0.0.1:{httpd.server_address[1]}/physics?map={name}"
-            return json.loads(urllib.request.urlopen(urllib.request.Request(url, method="POST")).read())
+            return json.loads(urllib.request.urlopen(urllib.request.Request(url, method="POST", headers={"X-Pioneer-Studio": "1"})).read())
 
         def until(test):
             t = time.time()
@@ -547,7 +616,7 @@ o = Path(sys.argv[2]); o.mkdir(parents=True); (o / "scene.xml").touch(); (o / "f
         try:
             with mock.patch.object(physics, "SIM", sim), mock.patch.object(physics, "CACHE", root), \
                     mock.patch.object(physics, "missing", lambda: []), \
-                    mock.patch.object(physics, "viewer_command", lambda d: [sys.executable, str(sim / "play.py"), str(d)]):
+                    mock.patch.object(physics, "viewer_command", lambda d, robot: [sys.executable, str(sim / "play.py"), str(d)]):
                 (den / "dark").touch()
                 self.assertTrue(press()["ok"])
                 until(lambda: link.job.get("error"))

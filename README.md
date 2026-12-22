@@ -270,7 +270,7 @@ In short: open `ios/PhoneScan.xcodeproj`, pick your team, run it on the phone, s
 
 ## Mac app: Pioneer Studio (`mac/`)
 
-One window that runs the robot link for you: the address to type into the phone, your scans, and a progress bar for each step from scan to photo view. It uses this checkout and its `.venv`, so do the [Quick start](#quick-start) first, then:
+One window that runs the robot link for you: your humanoid on the left (Pioneer, or your own from a URDF), and on the right the address to type into the phone, your scans, and a progress bar for each step from scan to photo view. It uses this checkout and its `.venv`, so do the [Quick start](#quick-start) first, then:
 
 ```bash
 ./mac/build.sh
@@ -368,12 +368,16 @@ On the iPhone 17 basement scan this gave 26 separate objects (couches, tables, p
 
 Pioneer Home isn't tied to the Pioneer. Any team can use it with their own robot: start the robot link with your URDF, and the app draws **your** robot (its CAD meshes, colours and name) on the 3D map, walking to each localization fix. No app update is needed.
 
+**In Pioneer Studio**: click *Add your humanoid…* and choose the URDF, or a folder or .zip with the URDF and its meshes (dropping it on the window works too). It works out which way the robot faces from its left and right legs; *Turn it* fixes a wrong guess. The phone and the physics room switch to it by themselves, and it is remembered. [`tests/box_bot.urdf`](tests/box_bot.urdf) is one to try. In Terminal, `python -m robot_link.robots my_robot.urdf` does the same.
+
+**On the robot itself**, with a camera and ROS:
+
 ```bash
 python -m robot_link.server --maps out --robot-urdf ~/my_robot/urdf/my_robot.urdf --name "Atlas" \
     --robot-forward +x --camera ros:/head_camera/color/image_raw --ros --base-from-camera "0.1 0 1.55 0 15 0"
 ```
 
-* **What's needed**: a URDF with mesh visuals (STL / OBJ / DAE / GLB). It's converted once (`tools/urdf_to_app_model.py`: decimated to ~90k triangles, every joint kept) and cached under `out/_robots/`. The app downloads it from `GET /robot/model` on connect and caches it by content id.
+* **What's needed**: a URDF whose visuals are meshes (STL / OBJ / DAE / GLB) or plain boxes, cylinders and spheres. A `.xacro` has to be turned into a URDF first. It's converted once (`tools/urdf_to_app_model.py`: decimated to ~90k triangles, every joint kept) and cached under `out/_robots/`. The app downloads it from `GET /robot/model` on connect and caches it by content id.
 * **Facing**: `--robot-forward` is the URDF axis the robot faces. REP-103 robots face `+x` (the default); the Pioneer faces `-y`.
 * **Walking**: the app animates hip pitch, knee, ankle pitch, shoulder pitch and finger curl. They're found from common joint names (`left_hip_pitch_joint`, `l_knee`, `Knee_L`, `r_mcp`, ...); the converter prints what it found. If yours differ, pass `--robot-gait roles.json`, e.g. `{"knee": {"left": "LKneePitch", "right": "RKneePitch"}}`.
 * **Camera**: any RealSense, or any ROS 2 image topic with `camera_info`. Set `--base-from-camera` to where it's mounted, so `/initialpose` is the robot base, not the camera.
