@@ -323,13 +323,20 @@ struct PhotoView: UIViewRepresentable {
             if trail.isEmpty {
                 let ideal = b.p - Self.chase * SIMD2(cos(b.yaw), sin(b.yaw))
                 func cost(_ q: SIMD2<Float>) -> Float {
-                    simd_distance(q, ideal) + 2 * abs(simd_distance(q, b.p) - Self.chase) + (occluder?.blocks(q, b.p) == true ? 10 : 0)
+                    let off: Float = abs(simd_distance(q, b.p) - Self.chase)
+                    let wall: Float = occluder?.blocks(q, b.p) == true ? 10 : 0
+                    return simd_distance(q, ideal) + 2 * off + wall
                 }
                 // somewhere the scan was filmed from if it's about right, else any clear floor around the humanoid
-                let seen = route.map { SIMD2($0.x, $0.y) }.map { ($0, cost($0)) }
-                let around = (0..<24).map { b.p + Self.chase * SIMD2(cos(b.yaw + Float($0) * .pi / 12), sin(b.yaw + Float($0) * .pi / 12)) }
-                    .filter { clearSpot(near: $0, reach: 0.05) != nil }.map { ($0, cost($0) + 0.8) }
-                trail = [(seen + around).min { $0.1 < $1.1 }?.0 ?? ideal]
+                var best = ideal, bestCost = Float.infinity
+                for q in route.map({ SIMD2($0.x, $0.y) }) where cost(q) < bestCost { (best, bestCost) = (q, cost(q)) }
+                for k in 0..<24 {
+                    let a: Float = b.yaw + Float(k) * .pi / 12
+                    let q: SIMD2<Float> = b.p + Self.chase * SIMD2(cos(a), sin(a))
+                    let c: Float = cost(q) + 0.8
+                    if c < bestCost, clearSpot(near: q, reach: 0.05) != nil { (best, bestCost) = (q, c) }
+                }
+                trail = [best]
             }
             var i = trail.lastIndex { simd_distance($0, b.p) >= Self.chase } ?? 0
             while i + 1 < trail.count, simd_distance(trail[i + 1], b.p) > 0.9, occluder?.blocks(trail[i], b.p) == true { i += 1 }
