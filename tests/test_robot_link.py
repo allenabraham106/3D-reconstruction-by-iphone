@@ -432,9 +432,10 @@ shutil.copytree({str(self.out)!r}, out)
 (out / "dense").mkdir()
 shutil.copy(out / "robot" / "cameras_metric.json", out / "dense" / "cameras.json")
 sys.path.insert(0, {str(HERE.parent / "recon")!r})
-from mvs import write_ply
+from tsdf import write_mesh_ply
 rng = np.random.default_rng(0)
-write_ply(out / "dense" / "dense.ply", rng.uniform(-2, 2, (3000, 3)), rng.integers(0, 255, (3000, 3)).astype(np.uint8))
+write_mesh_ply(out / "dense" / "dense.ply", rng.uniform(-2, 2, (3000, 3)), np.zeros((0, 3), int), rng.integers(0, 255, (3000, 3)))
+if (Path(sys.argv[1]) / "bad").exists(): raise ValueError("no photos in this scan")
 """)
         brush = root / "brush_app"                     # draws a bar only on a terminal, like the real one
         brush.write_text(f"""#!{sys.executable}
@@ -475,6 +476,15 @@ out.write_bytes(("ply\\nformat binary_little_endian 1.0\\nelement vertex 500\\n"
             self.assertEqual(link.splat_info()["bytes"] % 32, 0)
             self.assertGreater(link.splat_info()["bytes"], 32 * 100)
             self.assertEqual([(s["name"], s["photo"], s["can_make_photo"]) for s in link.scans()], [("den", True, True)])
+            # a scan that can't be reconstructed says why
+            with zipfile.ZipFile(root / "bad.zip", "w") as z:
+                z.writestr("bad", "")
+            link.job = {"state": "idle"}
+            link.ingest_upload("hall", root / "bad.zip")
+            wait()
+            self.assertEqual(link.job["state"], "failed")
+            self.assertIn("no photos in this scan", link.job["error"])
+            shutil.rmtree(root / "maps" / "hall")
             # training breaks: the map stays usable, the reason is reported, and it can be tried again
             den = root / "maps" / "den"
             shutil.rmtree(den / "splat")

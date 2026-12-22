@@ -42,7 +42,7 @@ struct StudioView: View {
                         Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
                     }
                 }
-                Text("In Pioneer Home, open Settings and enter this address. Your phone has to be on the same Wi-Fi.")
+                Text("In Pioneer Home, enter this address in the Robot tab. Your phone has to be on the same Wi-Fi.")
                     .font(.callout).foregroundStyle(.secondary)
             }
         }

@@ -614,7 +614,7 @@ class RobotLink:
         marks = [("[arkit]", 0.02), ("[sfm] features", 0.08), ("[sfm] matching", 0.2), ("[sfm] mapping", 0.4), ("[sfm] registered", 0.45),
                  ("[mvs] fused", 0.9), ("[mvs] wrote", 0.95), ("[robot_map]", 0.99)]
         p = subprocess.Popen([sys.executable, "-u", str(ROOT / "run.py"), str(dest), "--arkit", "--out", str(self.maps_root)],
-                             cwd=ROOT, stdout=subprocess.PIPE, text=True, errors="replace")
+                             cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         self.children.append(p)
         done, tail = 0.0, ""
         for line in p.stdout:
