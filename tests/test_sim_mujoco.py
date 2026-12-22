@@ -184,6 +184,28 @@ class SimMujocoTests(unittest.TestCase):
             pl.move(1.0, 0.0, 0.0)
         self.assertFalse(abs(pl.pose[0] - 0.3) < 0.2 and abs(pl.pose[1]) < 0.2)
 
+    def check_player(self, scene):
+        import play
+        g = play.Game(scene, at=(-1.4, 0.0, 0.0))                             # facing the table, 1.2 m away
+        self.assertEqual(list(g.free.values()), ["table_1"])
+        table = next(iter(g.free))
+        before = g.d.xpos[table].copy()
+        for _ in range(30):
+            g.step(0, 0, 0)
+        self.assertLess(np.abs(np.array(g.at) - [-1.4, 0, 0]).max(), 0.01)     # stands still on its own
+        for _ in range(60 * 3):
+            g.step(0.7, 0, 0)
+        moved = g.d.xpos[table] - before
+        self.assertGreater(moved[0], 0.2, "Pioneer walks into the table and pushes it along")
+        self.assertLess(abs(moved[2]), 0.1)
+        for _ in range(60 * 6):                                                # on until the wall at x = 2 stops them both
+            g.step(0.7, 0, 0)
+        self.assertLess(g.at[0], 2.0)
+        v = g.d.geom_xpos[[i for i in range(g.m.ngeom) if g.m.geom_group[i] == 1]]
+        self.assertTrue(-0.1 < v[:, 2].min() and v[:, 2].max() < 1.8, "Pioneer keeps standing on the floor")
+        x, y, yaw = play.Game(scene).at                                        # picks its own start, clear of the table
+        self.assertGreater(max(TABLE[0] - x, x - TABLE[1], TABLE[2] - y, y - TABLE[3]), 0.2)
+
     def test_objects_become_free_bodies_that_rest_on_the_floor(self):
         import json
         folder = Path(self.tmp.name) / "objects"; folder.mkdir()
@@ -198,6 +220,7 @@ class SimMujocoTests(unittest.TestCase):
         r = subprocess.run([sys.executable, str(SIM / "build_snapped_scene.py"), str(self.robot), str(scene), "--objects", str(folder),
                             "--hull-threshold", "0.1", "--faces", "50000"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+        self.check_player(scene)
         m = mujoco.MjModel.from_xml_path(str(scene / "scene.xml")); d = mujoco.MjData(m)
         names = [mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, i) or "" for i in range(m.ngeom)]
         self.assertFalse([n for n in names if n.startswith("furn_") and n != "furniture_visual"], "the table must not also stay in the room")

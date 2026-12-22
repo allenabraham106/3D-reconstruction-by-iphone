@@ -4,7 +4,7 @@ name: Mac app
 on:
   workflow_dispatch:
   push:
-    paths: ["mac/**", ".github/workflows/mac-app.yml"]
+    paths: ["mac/**", "sim/mujoco/play.py", "robot_link/physics.py", ".github/workflows/mac-app.yml"]
 
 jobs:
   build:
@@ -22,6 +22,20 @@ jobs:
           nohup python tests/photo_view_room.py 8770 > server.log 2>&1 &
           for i in $(seq 60); do curl -sf http://127.0.0.1:8770/scans && break; sleep 2; done
           "mac/Pioneer Studio.app/Contents/MacOS/PioneerStudio" --picture window.png
+      - name: Open the physics room
+        run: |
+          python -m robot_link.physics --setup          # what the Physics button does the first time
+          python -c "import clip, coacd, open3d; from ultralytics import YOLOE"
+          python - <<'PY'
+          import subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, "tests")
+          from test_sim_mujoco import SIM, synthetic_robot_dir
+          synthetic_robot_dir(Path("room/robot"))
+          subprocess.run([sys.executable, SIM / "build_snapped_scene.py", "room/robot", "room/mujoco/scene_objects", "--faces", "50000"], check=True)
+          PY
+          mjpython sim/mujoco/play.py room/mujoco/scene_objects --seconds 5 | tee play.log
+          grep -q ready play.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -29,3 +43,4 @@ jobs:
           path: |
             window.png
             server.log
+            play.log

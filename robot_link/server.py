@@ -371,6 +371,7 @@ class RobotLink:
         self.make_photos = make_photos
         self.work = threading.Lock()                 # one scan at a time
         self.children: list[subprocess.Popen] = []
+        self.window: dict = {"state": "closed"}      # the physics room on this computer's screen
         ready = self.available_maps()
         if ready:
             self.activate(ready[0])
@@ -403,7 +404,7 @@ class RobotLink:
                 "camera": self.camera.description, "ros": self.publisher is not None,
                 "live": {"available": type(self.camera) is not Camera, "viewers": self.frames.viewers,
                          "fps": round(self.frames.measured_fps, 1), "size": list(self.frames.size)},
-                "grid": info, "last": self.last, "job": self.job, "splat": self.splat_info()}
+                "grid": info, "last": self.last, "job": self.job, "physics": self.window, "splat": self.splat_info()}
 
     def splat_path(self) -> Path | None:
         p = self.maps_root / self.active / "robot" / "splat.splat" if self.active else None
@@ -601,14 +602,14 @@ class RobotLink:
     STEPS = [("unpack", "Unpacking the scan"), ("map", "Building the 3D map"), ("find", "Learning to find itself"),
              ("prepare", "Preparing the photos"), ("train", "Training the photo view"), ("finish", "Adding it to the map")]
 
-    def _begin(self, name: str, skip: tuple = ()) -> None:
+    def _begin(self, name: str, skip: tuple = (), steps: list | None = None) -> None:
         self.job = {"state": "starting", "name": name, "started": time.time(),
                     "steps": [{"id": k, "title": t, "state": "skipped" if k in skip else "waiting", "done": 0.0}
-                              for k, t in self.STEPS]}
+                              for k, t in steps or self.STEPS]}
 
     def _step(self, step: str, done: float = 0.0, state: str | None = None) -> None:
         """Moves the job to `step`; everything before it is finished. New lists, so /status never sees half a change."""
-        ids = [k for k, _ in self.STEPS]
+        ids = [s["id"] for s in self.job["steps"]]
         steps = []
         for s in self.job["steps"]:
             s = dict(s)
@@ -690,11 +691,11 @@ class RobotLink:
                     self._step("find", 1)
                     self.job = {**self.job, "map": ready}
                     if self.make_photos:
-                        for old in ("splat", "splat_work"):     # a re-sent scan has new cameras
+                        for old in ("splat", "splat_work", "objects", "mujoco/scene_objects"):     # a re-sent scan has new cameras
                             shutil.rmtree(out_dir / old, ignore_errors=True)
                         (out_dir / "robot" / "splat.splat").unlink(missing_ok=True)
                         self._photo_view(out_dir)
-                    self.job = {**self.job, "state": "done"}
+                    self.job = {**self.job, "state": "done", "finished": time.time()}
                 except Exception as e:  # report to the app instead of dying silently
                     self._fail(e, ready)
         threading.Thread(target=run, daemon=True).start()
@@ -707,18 +708,74 @@ class RobotLink:
                     self._begin(name, ("unpack", "map", "find"))
                     self.job = {**self.job, "map": name}
                     self._photo_view(self.maps_root / name)
-                    self.job = {**self.job, "state": "done"}
+                    self.job = {**self.job, "state": "done", "finished": time.time()}
                 except Exception as e:
                     self._fail(e, name)
         threading.Thread(target=run, daemon=True).start()
 
+    def add_physics(self, name: str) -> None:
+        """Make a map's MuJoCo room, with the furniture as things that move, then open it."""
+        from . import physics
+
+        def run():
+            started: list = []
+
+            def on_start(proc):
+                started.append(proc)
+                self.children.append(proc)
+            with self.work:
+                try:
+                    self._begin(name, () if physics.missing() else ("setup",), physics.STEPS)
+                    self.job = {**self.job, "map": name}
+                    physics.make(self.maps_root / name, lambda step, done: self._step(step, done, "building the physics room"), on_start)
+                    self.job = {**self.job, "state": "done", "finished": time.time()}
+                except Exception as e:
+                    self._fail(e, name)
+                    return
+                finally:
+                    for p in started:
+                        self.children.remove(p)
+            self.open_physics(name)
+        threading.Thread(target=run, daemon=True).start()
+
+    def open_physics(self, name: str) -> None:
+        """Opens the MuJoCo window on this computer; one at a time."""
+        from . import physics
+        with self.lock:
+            if self.window["state"] != "closed":
+                return
+            self.window = {"state": "opening", "map": name}
+
+        def run():
+            tail, code, opened = "", 1, False
+            try:
+                p = subprocess.Popen(physics.viewer_command(self.maps_root / name), cwd=ROOT, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, errors="replace")
+                self.children.append(p)
+                for line in p.stdout:
+                    sys.stdout.write(line)
+                    tail = line.strip() or tail
+                    if tail == "ready":
+                        opened = True
+                        self.window = {"state": "open", "map": name}
+                p.stdout.close()
+                code = p.wait()
+                self.children.remove(p)
+            except (OSError, RuntimeError) as e:
+                tail = str(e)
+            self.window = {"state": "closed", **({"map": name, "error": f"The physics window closed: {tail}"} if code > 0 or (code and not opened) else {})}
+        threading.Thread(target=run, daemon=True).start()
+
     def scans(self) -> list[dict]:
+        from .physics import has_scene
         out = []
         for name in self.available_maps():
             d = self.maps_root / name
             cams = d / "robot" / "cameras_metric.json"
             out.append({"name": name, "active": name == self.active, "photo": (d / "robot" / "splat.splat").exists(),
-                        "can_make_photo": (d / "dense" / "cameras.json").exists(),
+                        "can_make_photo": (d / "dense" / "cameras.json").exists(), "physics": has_scene(d),
+                        "can_make_physics": all((d / f).exists() for f in ("frames", "robot/mesh_metric.ply", "robot/map_metric.ply",
+                                                                           "robot/voxels.npz", "robot/occupancy_with_inferred.pgm")),
                         "made": cams.stat().st_mtime if cams.exists() else None})
         return out
 
@@ -859,6 +916,20 @@ def make_handler(link: RobotLink):
                     if link.work.locked():
                         return self._json(409, {"ok": False, "reason": "still working on another scan"})
                     link.add_photo_view(name)
+                    return self._json(200, {"ok": True, "map": name})
+                if u.path == "/physics":                     # make the MuJoCo room if there is none, and open it
+                    if self.client_address[0] not in ("127.0.0.1", "::1"):     # it opens a window here, and may install things
+                        return self._json(403, {"ok": False, "reason": "only from this computer"})
+                    name = q.get("map", [link.active or ""])[0]
+                    if name not in link.available_maps():
+                        return self._json(404, {"ok": False, "reason": f"no map named {name!r}"})
+                    from .physics import has_scene
+                    if has_scene(link.maps_root / name):
+                        link.open_physics(name)
+                    elif link.work.locked():
+                        return self._json(409, {"ok": False, "reason": "still working on another scan"})
+                    else:
+                        link.add_physics(name)
                     return self._json(200, {"ok": True, "map": name})
                 if u.path == "/localize":
                     source = q.get("source", ["robot"])[0]

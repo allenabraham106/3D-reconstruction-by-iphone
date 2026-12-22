@@ -9,13 +9,17 @@ final class Studio: ObservableObject {
         var state: String
         var name: String?
         var started: Double?
+        var finished: Double?
         var error: String?
         var steps: [Step]?
     }
-    struct Status: Codable { let job: Job }
+    /// The MuJoCo window.
+    struct Physics: Codable, Equatable { var state: String, map: String?, error: String? }
+    struct Status: Codable { let job: Job, physics: Physics? }
     struct Scan: Codable, Identifiable, Equatable {
         let name: String, active: Bool, photo: Bool, can_make_photo: Bool
         let made: Double?
+        let physics: Bool?, can_make_physics: Bool?      // missing from an older server
         var id: String { name }
     }
     struct Scans: Codable { let address: String, scans: [Scan], brush: Bool }
@@ -26,6 +30,7 @@ final class Studio: ObservableObject {
     @Published private(set) var scans: [Scan] = []
     @Published private(set) var address: String?
     @Published private(set) var job = Job(state: "idle")
+    @Published private(set) var physics = Physics(state: "closed")
     @Published private(set) var hasBrush = true
     @Published var message: String?
 
@@ -112,6 +117,7 @@ final class Studio: ObservableObject {
             let (all, status) = try await (s, st)
             if scans != all.scans { scans = all.scans }
             if job != status.job { job = status.job }
+            if let p = status.physics, p != physics { physics = p }
             address = all.address
             hasBrush = all.brush
             server = .running
@@ -130,8 +136,13 @@ final class Studio: ObservableObject {
 
     var isWorking: Bool { !["idle", "done", "failed"].contains(job.state) }
 
-    func makePhoto(_ scan: Scan) async {
-        var parts = URLComponents(url: url.appendingPathComponent("photo"), resolvingAgainstBaseURL: false)!
+    func makePhoto(_ scan: Scan) async { await post("photo", scan) }
+
+    /// Opens the scan's MuJoCo room, making it first if there is none.
+    func openPhysics(_ scan: Scan) async { await post("physics", scan) }
+
+    private func post(_ path: String, _ scan: Scan) async {
+        var parts = URLComponents(url: url.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
         parts.queryItems = [URLQueryItem(name: "map", value: scan.name)]
         var r = URLRequest(url: parts.url!)
         r.httpMethod = "POST"

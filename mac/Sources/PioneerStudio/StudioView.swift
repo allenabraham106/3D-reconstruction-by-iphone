@@ -18,6 +18,7 @@ struct StudioView: View {
                 }
             }
             if let steps = studio.job.steps, studio.isWorking || studio.job.error != nil { progress(steps) }
+            if !studio.isWorking, studio.job.error == nil, let done { finished(done) }
             scans
             Spacer(minLength: 0)
         }
@@ -49,6 +50,24 @@ struct StudioView: View {
                 }
                 Text("In Pioneer Home, enter this address in the Robot tab. Your phone has to be on the same Wi-Fi.")
                     .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// How long the last job took, in words.
+    private var done: String? {
+        guard studio.job.state == "done", let a = studio.job.started, let b = studio.job.finished else { return nil }
+        return Duration.seconds(max(1, b - a)).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide, maximumUnitCount: 2))
+    }
+
+    private func finished(_ time: String) -> some View {
+        Card {
+            HStack(spacing: 10) {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).font(.title2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(studio.job.name ?? "Your scan") is ready").font(.headline)
+                    Text("It took \(time).").font(.callout).foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -98,6 +117,14 @@ struct StudioView: View {
                         Button("Make photo view") { Task { await studio.makePhoto(scan) } }
                             .disabled(studio.isWorking || !studio.hasBrush)
                     }
+                    if scan.physics == true || scan.can_make_physics == true {
+                        Button(studio.physics.state == "opening" && studio.physics.map == scan.name ? "Opening…" : "Physics") {
+                            Task { await studio.openPhysics(scan) }
+                        }
+                        .help(scan.physics == true ? "Walk Pioneer around this room and push the furniture"
+                              : "Turns this scan into a MuJoCo room with furniture that moves")
+                        .disabled(studio.physics.state != "closed" || (scan.physics != true && studio.isWorking))
+                    }
                     Button { studio.showInFinder(scan) } label: { Image(systemName: "folder") }
                         .help("Show in Finder")
                 }
@@ -108,6 +135,11 @@ struct StudioView: View {
                 Text("Photo views need Brush. Download it from github.com/ArthurBrussee/brush/releases and leave it in Downloads.")
                     .font(.callout).foregroundStyle(.secondary)
             }
+            if studio.physics.state == "open" {
+                Text("In the physics window: arrow keys walk Pioneer, drag turns the view, scroll zooms, Backspace starts over.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            if let m = studio.physics.error { Text(m).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
             if let m = studio.message { Text(m).font(.callout).foregroundStyle(.red) }
         }
     }
@@ -115,6 +147,7 @@ struct StudioView: View {
     private func detail(_ s: Studio.Scan) -> String {
         var parts = [s.photo ? "Map and photo view" : "Map"]
         if let t = s.made { parts.append(Date(timeIntervalSince1970: t).formatted(date: .abbreviated, time: .omitted)) }
+        if s.physics == true { parts.append("physics") }
         if s.active { parts.append("in use") }
         return parts.joined(separator: " · ")
     }

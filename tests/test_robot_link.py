@@ -504,6 +504,76 @@ out.write_bytes(("ply\\nformat binary_little_endian 1.0\\nelement vertex 500\\n"
             self.assertIsNotNone(link.splat_info())
         shutil.rmtree(root)
 
+    def test_physics_room(self):
+        """The Physics button: makes the MuJoCo room once, opens it, and says why when something fails."""
+        import shutil
+        import urllib.error
+        import urllib.request
+        from unittest import mock
+        from http.server import ThreadingHTTPServer
+        from robot_link import physics
+        root = Path(tempfile.mkdtemp())
+        shutil.copytree(self.out, root / "maps" / "den")
+        den = root / "maps" / "den"
+        sim = root / "sim"; sim.mkdir()
+        (sim / "segment_objects.py").write_text("""
+import sys
+from pathlib import Path
+d = Path(sys.argv[1])
+if (d / "dark").exists(): raise ValueError("the photos are too dark")
+for i in (0, 50): print(f"  detecting {i}/100")
+(d / "objects").mkdir(); (d / "objects" / "objects.json").write_text("[]")
+""")
+        (sim / "build_snapped_scene.py").write_text("""
+import sys
+from pathlib import Path
+print("room.obj: 3 faces"); print("[x] [CoACD] [info] noise")
+o = Path(sys.argv[2]); o.mkdir(parents=True); (o / "scene.xml").touch(); (o / "footprint.npz").touch()
+""")
+        (sim / "play.py").write_text('import sys, time; print("ready", flush=True); time.sleep(1); sys.exit("no screen")')
+        link = server.RobotLink(root / "maps", "Pioneer", server.Camera(), None, root / "captures")
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(link))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+        def press(name="den"):
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/physics?map={name}"
+            return json.loads(urllib.request.urlopen(urllib.request.Request(url, method="POST")).read())
+
+        def until(test):
+            t = time.time()
+            while not test():
+                self.assertLess(time.time() - t, 30, (link.job, link.window))
+                time.sleep(0.05)
+        try:
+            with mock.patch.object(physics, "SIM", sim), mock.patch.object(physics, "CACHE", root), \
+                    mock.patch.object(physics, "missing", lambda: []), \
+                    mock.patch.object(physics, "viewer_command", lambda d: [sys.executable, str(sim / "play.py"), str(d)]):
+                (den / "dark").touch()
+                self.assertTrue(press()["ok"])
+                until(lambda: link.job.get("error"))
+                self.assertIn("too dark", link.job["error"])
+                self.assertEqual([s["state"] for s in link.job["steps"]], ["skipped", "failed", "waiting"])
+                (den / "dark").unlink()
+                until(lambda: not link.work.locked())
+                press()
+                until(lambda: link.window["state"] == "open")
+                self.assertEqual([s["state"] for s in link.job["steps"]], ["skipped", "done", "done"])
+                self.assertGreaterEqual(link.job["finished"], link.job["started"])
+                self.assertTrue(link.scans()[0]["physics"])
+                until(lambda: link.window["state"] == "closed")
+                self.assertIn("no screen", link.window["error"])
+                started = link.job["started"]
+                press()                                        # the room is there now: straight to the window
+                until(lambda: link.window["state"] == "open")
+                self.assertEqual(link.job["started"], started)
+                until(lambda: link.window["state"] == "closed")
+                with self.assertRaises(urllib.error.HTTPError):
+                    press("attic")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            shutil.rmtree(root)
+
     def test_http_server(self):
         img, C, _ = self.queries[0]
         robot_img = self.root / "robot_cam.jpg"

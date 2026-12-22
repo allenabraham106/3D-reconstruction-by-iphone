@@ -1,0 +1,338 @@
+"""Walk Pioneer around a scanned room under physics and push the furniture.
+
+    mjpython play.py <scene_dir>                       # arrow keys walk and turn, , and . step sideways
+    python   play.py <scene_dir> --film push.mp4       # no window: Pioneer walks up to something heavy and pushes it
+
+scene_dir comes from build_snapped_scene.py; only objects made with --objects can move. In the window, drag turns the view,
+scroll zooms, Backspace starts over, and double-clicking an object then Ctrl + right-dragging pulls it.
+
+Pioneer is the phone app's model (--robot: any .robot file from tools/urdf_to_app_model.py). It is a 60 kg body that slides
+over the floor with limited force (--force, newtons): walls stop it, light things move, heavy things move slowly. The legs and
+arms are animated to match the speed. It does not balance and cannot fall: there is no walking controller here.
+"""
+import argparse
+import json
+import math
+import os
+import struct
+import sys
+import time
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from walk_camera import inflate, key_poller, load_free_map  # noqa: E402
+from scene_info import scene_info  # noqa: E402
+
+ROBOT = Path(__file__).resolve().parents[2] / "ios" / "PhoneScan" / "Pioneer.robot"
+STRIDE = 0.55                    # metres per step, as in the app
+RADIUS = 0.24
+
+
+def quat(axis, angle):
+    return np.r_[math.cos(angle / 2), np.asarray(axis, float) / np.linalg.norm(axis) * math.sin(angle / 2)]
+
+
+def mul(*qs):
+    out = np.array([1.0, 0, 0, 0])
+    for q in qs:
+        r = np.zeros(4); mujoco.mju_mulQuat(r, out, np.asarray(q, float)); out = r
+    return out
+
+
+def turned(q, v):
+    r = np.zeros(3); mujoco.mju_rotVecQuat(r, np.asarray(v, float), np.asarray(q, float)); return r
+
+
+class Body:
+    """The app's robot model as MuJoCo bodies without joints: the walk is drawn by turning them, physics never sees it."""
+
+    def __init__(self, path):
+        b = Path(path).read_bytes()
+        if b[:4] != b"PRBT":
+            sys.exit(f"{path} is not a .robot file")
+        n = struct.unpack("<I", b[4:8])[0]
+        self.man, self.buf = json.loads(b[8:8 + n]), b[8 + n:]
+        self.links = self.man["links"]
+        self.joints = {L["joint"]["name"]: L["joint"] for L in self.links
+                       if L.get("joint") and L["joint"]["type"] in ("revolute", "continuous")}
+        self.link_of = {L["joint"]["name"]: i for i, L in enumerate(self.links) if L.get("joint")}
+        self.index = {L["name"]: i for i, L in enumerate(self.links)}
+        fx, fy = self.man.get("forward") or [0, -1]
+        self.root = quat([0, 0, 1], -math.atan2(fy, fx))
+        self.fixed = [mul(quat([0, 0, 1], j["rpy"][2]), quat([0, 1, 0], j["rpy"][1]), quat([1, 0, 0], j["rpy"][0]))
+                      if (j := L.get("joint")) else self.root for L in self.links]
+        self.phase = self.amp = self.reach = 0.0
+        self.rest = self.fk({})
+        self.gait = {k: v for k, v in self.man.get("gait", {}).items()}
+
+    def add(self, spec, parent):
+        off, made = self.man["index_offset"], []
+        for i, L in enumerate(self.links):
+            j = L.get("joint")
+            pos = j["xyz"] if j else [0, 0, -(self.man.get("foot_z") or 0)]
+            made.append((made[self.index[L["parent"]]] if j else parent).add_body(name=f"pioneer_{L['name']}", pos=pos, quat=self.fixed[i]))
+            for k, p in enumerate(L["parts"]):
+                v = np.frombuffer(self.buf, "<f4", p["v"][1] * 6, p["v"][0] * 24).reshape(-1, 6)[:, :3]
+                f = np.frombuffer(self.buf, "<u4", p["i"][1], off + p["i"][0] * 4)
+                if len(f) < 12 or np.linalg.matrix_rank(v - v.mean(0), tol=1e-4) < 3:
+                    continue                                    # MuJoCo wants meshes with some thickness
+                name = f"pioneer_{i}_{k}"
+                spec.add_mesh(name=name, uservert=v.astype(float).ravel(), userface=f.astype(np.int32),
+                              inertia=mujoco.mjtMeshInertia.mjMESH_INERTIA_SHELL)
+                made[-1].add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=name, rgba=p["color"], contype=0, conaffinity=0, mass=0, group=1)
+
+    def fk(self, angles):
+        """Turn and height of every link in the robot's own frame."""
+        out = []
+        for i, L in enumerate(self.links):
+            j = L.get("joint")
+            if not j:
+                out.append((self.fixed[i], np.zeros(3), self.fixed[i])); continue
+            q, p, _ = out[self.index[L["parent"]]]
+            before = mul(q, self.fixed[i])
+            out.append((mul(before, quat(j["axis"], angles.get(j["name"], 0.0))), p + turned(q, j["xyz"]), before))
+        return out
+
+    def _side(self, name):                                      # +1 when the joint's larger range is the positive one
+        return 1 if abs(self.joints[name]["upper"]) >= abs(self.joints[name]["lower"]) else -1
+
+    def _clamp(self, name, a):
+        j = self.joints[name]
+        return min(j["upper"], max(j["lower"], a)) if j["upper"] > j["lower"] else a
+
+    def pose(self, m, moved, pushing, dt):
+        """Moves the legs on by `moved` metres; the arms come up while it is pushing something."""
+        self.phase += moved / STRIDE * math.pi
+        self.amp += (float(abs(moved) > 0.05 * dt) - self.amp) * (1 - math.exp(-dt / 0.15))
+        self.reach += (float(pushing) - self.reach) * (1 - math.exp(-dt / 0.2))
+        g, a, drop = self.gait, {}, []
+        role = lambda r, s: (g.get(r) or {}).get(s)
+        for n in g.get("curl") or []:
+            a[n] = 0.25 * (self.joints[n]["upper"] if self._side(n) > 0 else self.joints[n]["lower"])
+        for side, o in (("left", 0.0), ("right", math.pi)):
+            s, lift = math.sin(self.phase + o) * self.amp, max(0.0, math.cos(self.phase + o)) * self.amp
+            hip, knee, ankle, sh, el = (role(r, side) for r in ("hip_pitch", "knee", "ankle_pitch", "shoulder_pitch", "elbow"))
+            if hip: a[hip] = self._clamp(hip, self._side(hip) * (0.04 + 0.34 * s + 0.16 * lift))
+            if knee: a[knee] = self._clamp(knee, self._side(knee) * (0.08 + 0.55 * lift))
+            if el: a[el] = 0.12 * (self.joints[el]["upper"] if self._side(el) > 0 else self.joints[el]["lower"])
+            if sh and hip:
+                ax = [turned(self.rest[self.link_of[n]][2], self.joints[n]["axis"]) for n in (sh, hip)]
+                forward = (1 if ax[0] @ ax[1] > 0 else -1) * self._side(hip)     # the way this arm swings forward
+                a[sh] = self._clamp(sh, forward * ((1 - self.reach) * -0.28 * s + self.reach * 0.6))
+        now = self.fk(a)
+        for side in ("left", "right"):                          # level soles, the lower foot on the floor
+            ankle = role("ankle_pitch", side)
+            if ankle:
+                i = self.link_of[ankle]
+                q = mul(now[i][2] * [1, -1, -1, -1], self.rest[i][2])
+                a[ankle] = self._clamp(ankle, math.remainder(2 * math.atan2(q[1:] @ np.asarray(self.joints[ankle]["axis"]), q[0]), 2 * math.pi))
+                drop.append(max(0.0, now[i][1][2] - self.rest[i][1][2]))
+        for n, v in a.items():
+            i = self.link_of[n]
+            m.body_quat[self.ids[i]] = mul(self.fixed[i], quat(self.joints[n]["axis"], v))
+        m.body_pos[self.ids[0]][2] = -(self.man.get("foot_z") or 0) - (min(drop) if drop else 0)
+
+    def bind(self, m):
+        self.ids = [m.body(f"pioneer_{L['name']}").id for L in self.links]
+
+
+def movable(m):
+    """Bodies that can be pushed: {body id: name}."""
+    return {b: m.body(b).name for b in range(1, m.nbody) if m.body_jntnum[b] and m.jnt_type[m.body_jntadr[b]] == mujoco.mjtJoint.mjJNT_FREE}
+
+
+def boxes(m, d, geoms):
+    """World-aligned bounds of mesh geoms: (n, 2, 3)."""
+    out = []
+    for g in geoms:
+        k = m.geom_dataid[g]
+        v = m.mesh_vert[m.mesh_vertadr[k]:][:m.mesh_vertnum[k]] @ d.geom_xmat[g].reshape(3, 3).T + d.geom_xpos[g]
+        out.append((v.min(0), v.max(0)))
+    return np.array(out).reshape(-1, 2, 3)
+
+
+def slivers(m, d):
+    """Bits of furniture the scene builder left in the room that would pin a movable thing in place: small ones right next
+    to it, and any that sit inside its own outline (a couch's front edge, clutter under a table)."""
+    from scipy.spatial import ConvexHull
+    free = movable(m)
+    solid = np.flatnonzero((m.geom_contype > 0) & (m.geom_type == mujoco.mjtGeom.mjGEOM_MESH))
+    room = [g for g in solid if m.geom_bodyid[g] == 0]
+    B = boxes(m, d, room)
+    out = set()
+    for b in free:
+        mine = [g for g in solid if m.geom_bodyid[g] == b]
+        if not mine or not room:
+            continue
+        T = boxes(m, d, mine)
+        for g, (lo, hi) in zip(room, B):
+            if np.prod(hi - lo) < 0.02 and ((T[:, 0] - 0.04 < hi) & (T[:, 1] + 0.04 > lo)).all(1).any():
+                out.add(m.geom(g).name)
+        V = np.concatenate([m.mesh_vert[m.mesh_vertadr[k]:][:m.mesh_vertnum[k]] @ d.geom_xmat[g].reshape(3, 3).T + d.geom_xpos[g]
+                            for g in mine for k in [m.geom_dataid[g]]])
+        side = ConvexHull(V[:, :2]).equations                   # outward normal and offset of every edge seen from above
+        for g, (lo, hi) in zip(room, B):
+            mid = (lo + hi) / 2
+            if (side[:, :2] @ mid[:2] + side[:, 2]).max() < 0.08 and hi[2] < V[:, 2].max() + 0.05:
+                out.add(m.geom(g).name)
+    return out
+
+
+def start(m, d, D, robot_dir):
+    """A clear spot facing something heavy that has room to move; else near the middle of the room."""
+    free = movable(m)
+    cx, cy, *_ = scene_info(D)
+    solid = [g for g in range(m.ngeom) if m.geom_contype[g] and m.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH and m.geom_group[g] == 3]
+    B = boxes(m, d, solid)
+    fm = load_free_map(D, str(robot_dir))
+    if fm is None:
+        return cx, cy, 0.0
+    ok, org, res = inflate(*fm, RADIUS + 0.12)
+    P = org + (np.argwhere(ok) + 0.5) * res
+    if len(B) and len(P):                                       # also clear of the furniture's own shapes
+        gap = np.maximum(np.maximum(B[None, :, 0, :2] - P[:, None], P[:, None] - B[None, :, 1, :2]), 0)
+        P = P[np.linalg.norm(gap, axis=2).min(1) > RADIUS + 0.2]
+    if not len(P):
+        return cx, cy, 0.0
+    if not free:
+        x, y = P[np.argmin(np.linalg.norm(P - [cx, cy], axis=1))]
+        return x, y, 0.0
+    best = (0.0, None)
+    for b in free:                                              # the heaviest thing with open floor behind it
+        c = d.xipos[b][:2]
+        r = np.linalg.norm(P - c, axis=1)
+        for p in P[(r > 1.0) & (r < 2.2)][::3]:
+            to = (c - p) / np.linalg.norm(c - p)
+            ij = ((c + np.arange(0.6, 2.2, 0.1)[:, None] * to - org) / res).astype(int)
+            on = (ij >= 0).all(1) & (ij < fm[0].shape).all(1)
+            room = np.mean([bool(o and fm[0][tuple(k)]) for o, k in zip(on, ij)])
+            score = room * min(m.body_mass[b], 60) ** 0.5
+            if score > best[0]:
+                best = (score, (p[0], p[1], math.atan2(to[1], to[0])))
+    if best[1]:
+        return best[1]
+    x, y = P[np.argmin(np.linalg.norm(P - [cx, cy], axis=1))]
+    return x, y, 0.0
+
+
+class Game:
+    def __init__(self, D, robot=ROBOT, force=450.0, at=None):
+        D = str(D).rstrip("/")
+        m = mujoco.MjModel.from_xml_path(f"{D}/scene.xml"); d = mujoco.MjData(m); mujoco.mj_forward(m, d)
+        x, y, yaw = at or start(m, d, D, os.path.normpath(os.path.join(D, "..", "..", "robot")))
+        drop, things = slivers(m, d), set(movable(m).values())
+        spec = mujoco.MjSpec.from_file(f"{D}/scene.xml")
+        for g in list(spec.worldbody.geoms):
+            if g.name in drop:
+                spec.delete(g)
+            elif g.name.startswith("wall_"):
+                g.rgba[3] = 0.25                                # see into the room from outside
+        for b in spec.bodies:
+            if b.name in things:
+                for g in b.geoms:
+                    g.friction = [0.4, 0.005, 0.0001]; g.priority = 1      # feet on carpet or wood, not rubber
+        base = spec.worldbody.add_body(name="pioneer", pos=[x, y, 0], quat=quat([0, 0, 1], yaw), gravcomp=1)
+        for n, t, ax in (("px", "SLIDE", [1, 0, 0]), ("py", "SLIDE", [0, 1, 0]), ("pyaw", "HINGE", [0, 0, 1])):
+            base.add_joint(name=n, type=getattr(mujoco.mjtJoint, f"mjJNT_{t}"), axis=ax)
+        common = dict(group=4, friction=[0.3, 0.005, 0.0001], priority=2)
+        base.add_geom(name="pioneer_body", type=mujoco.mjtGeom.mjGEOM_CAPSULE, fromto=[0, 0, 0.2 + RADIUS, 0, 0, 1.5 - RADIUS], size=[RADIUS, 0, 0], mass=59, **common)
+        base.add_geom(name="pioneer_hands", type=mujoco.mjtGeom.mjGEOM_BOX, pos=[0.28, 0, 0.78], size=[0.07, 0.22, 0.1], mass=1, **common)
+        self.body = Body(robot)
+        self.body.add(spec, base)
+        spec.visual.global_.offwidth, spec.visual.global_.offheight = 1280, 720
+        self.m = spec.compile(); self.d = mujoco.MjData(self.m)
+        self.body.bind(self.m)
+        self.yaw0, self.force, self.dropped = yaw, force, drop
+        self.dof = self.m.joint("px").dofadr[0]; self.q = self.m.joint("px").qposadr[0]
+        self.mine = {self.m.geom("pioneer_body").id, self.m.geom("pioneer_hands").id}
+        self.free = movable(self.m)
+        self.pushing = False
+        self.body.pose(self.m, 0, False, 1 / 60); mujoco.mj_forward(self.m, self.d)
+
+    @property
+    def at(self):
+        x, y, a = self.d.qpos[self.q:self.q + 3]
+        c, s = math.cos(self.yaw0), math.sin(self.yaw0)
+        p = self.m.body("pioneer").pos
+        return p[0] + c * x - s * y, p[1] + s * x + c * y, self.yaw0 + a
+
+    def step(self, fwd, side, turn, dt=1 / 60):
+        """One drawn frame: walk at (fwd, side) m/s and turn at `turn` rad/s, as far as the force allows."""
+        m, d, k, q = self.m, self.d, self.dof, self.q
+        before = d.qpos[q:q + 2].copy()
+        for _ in range(max(1, round(dt / m.opt.timestep))):
+            a = d.qpos[q + 2]; c, s = math.cos(a), math.sin(a)
+            f = 5000 * (np.array([c * fwd - s * side, s * fwd + c * side]) - d.qvel[k:k + 2])
+            f *= min(1.0, self.force / max(np.linalg.norm(f), 1e-9))
+            d.qfrc_applied[k:k + 2] = f
+            d.qfrc_applied[k + 2] = np.clip(400 * (turn - d.qvel[k + 2]), -120, 120)
+            mujoco.mj_step(m, d)
+        pairs = d.contact.geom[:d.ncon]
+        self.pushing = any((a in self.mine and m.geom_bodyid[b] in self.free) or (b in self.mine and m.geom_bodyid[a] in self.free) for a, b in pairs)
+        a = d.qpos[q + 2]
+        gone = (d.qpos[q:q + 2] - before) @ [math.cos(a), math.sin(a)]
+        self.body.pose(m, gone, self.pushing and fwd > 0, dt)
+
+
+def options(opt):
+    opt.geomgroup[:] = 0; opt.geomgroup[1] = opt.geomgroup[2] = 1
+
+
+def play(g, seconds=0):
+    import mujoco.viewer
+    held = key_poller()
+    if held is None:
+        print("arrow keys are only read on a Mac: Pioneer stands still here", flush=True)
+        held = lambda _: 0
+    with mujoco.viewer.launch_passive(g.m, g.d, show_left_ui=False, show_right_ui=False) as v:
+        options(v.opt)
+        x, y, yaw = g.at
+        v.cam.lookat[:] = [x, y, 0.9]; v.cam.distance = 4.2; v.cam.azimuth = math.degrees(yaw) - 25; v.cam.elevation = -28
+        print("ready", flush=True)
+        t0 = last = time.time()
+        while v.is_running() and (not seconds or time.time() - t0 < seconds):
+            now = time.time(); dt = min(0.05, max(1 / 120, now - last)); last = now
+            fwd = 0.9 * (held(126) - held(125)); side = 0.6 * (held(43) - held(47)); turn = 1.8 * (held(123) - held(124))
+            with v.lock():
+                g.step(fwd, side, turn, dt)
+                if fwd or side or turn:                          # follows Pioneer; the angle stays yours
+                    v.cam.lookat[:2] += (np.array(g.at[:2]) - v.cam.lookat[:2]) * (1 - math.exp(-dt / 0.25))
+            v.sync()
+            time.sleep(max(0, 1 / 60 - (time.time() - now)))
+
+
+def film(g, path, seconds, fps=30):
+    import cv2
+    r = mujoco.Renderer(g.m, 720, 1280, max_geom=20000)
+    opt = mujoco.MjvOption(); options(opt)
+    out = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (1280, 720))
+    cam = mujoco.MjvCamera(); cam.distance = 4.2; cam.elevation = -28; cam.azimuth = math.degrees(g.at[2]) - 40
+    for _ in range(int(seconds * fps)):
+        g.step(0.7, 0, 0, 1 / fps)
+        cam.lookat[:] = [*g.at[:2], 0.8]
+        r.update_scene(g.d, camera=cam, scene_option=opt)
+        out.write(r.render()[..., ::-1])
+    out.release()
+    print(f"wrote {path}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("scene_dir"); ap.add_argument("--robot", type=Path, default=ROBOT)
+    ap.add_argument("--force", type=float, default=450.0, help="hardest it can push (N)")
+    ap.add_argument("--at", nargs=3, type=float, metavar=("X", "Y", "YAW"), help="start here (metres, degrees)")
+    ap.add_argument("--film", type=Path); ap.add_argument("--seconds", type=float, default=0)
+    a = ap.parse_args()
+    g = Game(a.scene_dir, a.robot, a.force, (a.at[0], a.at[1], math.radians(a.at[2])) if a.at else None)
+    print(f"{len(g.free)} things to push; Pioneer at ({g.at[0]:.2f}, {g.at[1]:.2f})", flush=True)
+    if a.film:
+        film(g, a.film, a.seconds or 6)
+    else:
+        play(g, a.seconds)
+
+
+if __name__ == "__main__":
+    main()

@@ -77,7 +77,18 @@ python $S/render_preview.py $O/scene x     # oblique views with the walls hidden
 mjpython $S/view_scene.py $O/scene         # macOS needs mjpython; `python -m mujoco.viewer` crashed on the Mac tried
 ```
 
-## 4. Walk a camera or a humanoid around
+## 4. Push things around
+
+```bash
+mjpython $S/play.py $O/scene_objects                     # arrow keys walk Pioneer (, and . step sideways); it pushes what is in the way
+python   $S/play.py $O/scene_objects --film push.mp4     # no window: a clip of it pushing something heavy
+```
+
+Pioneer Studio's **Physics** button runs all of this (`robot_link/physics.py`). Pioneer is the phone app's model on a 60 kg body
+that slides with limited force (`--force`, 450 N), with friction 0.4 under the furniture. Bits of furniture the segmentation left in
+the room are taken out of the collision when they sit inside an object's outline, or they would pin it in place.
+
+## 5. Walk a camera or a humanoid around
 
 ```bash
 # head-height camera that collides with walls/furniture; saves RGB, depth and ground-truth poses
@@ -115,6 +126,7 @@ so the script adds 90 degrees to make yaw 0 face +x. It stays off the scan's obs
 | `scene_utils.py` | helpers for it: mesh cleanup and decimation, the flat-colour-per-face OBJ writer, the occupancy-map reader |
 | `scene_info.py` | a scene's centre, size and an inside-the-room test (from `footprint.npz`) |
 | `check_scene.py`, `render_preview.py`, `view_scene.py` | physics check, preview renders, 3D viewer |
+| `play.py` | Pioneer under your arrow keys, pushing furniture |
 | `walk_camera.py`, `place_humanoid.py` | the camera walker and the humanoid placer |
 
 ## Known limits
