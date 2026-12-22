@@ -3,6 +3,16 @@ import MetalSplatter
 import SwiftUI
 import simd
 
+/// When the newest finished depth sort began. Written from the renderer's sorting thread.
+final class SortClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var began: CFTimeInterval = 0, done: CFTimeInterval = 0
+
+    func start() { lock.withLock { began = CACurrentMediaTime() } }
+    func finish() { lock.withLock { done = began } }
+    var latest: CFTimeInterval { lock.withLock { done } }
+}
+
 /// Where the photo view is seen from.
 enum PhotoAngle: CaseIterable {
     case behind, above, eyes
@@ -170,6 +180,8 @@ struct PhotoView: UIViewRepresentable {
         private var drawn: Eye?
         private var lastChange = CACurrentMediaTime()
         private var lastDraw = CACurrentMediaTime()
+        private let sorts = SortClock()
+        private var drawnSort: CFTimeInterval = 0        // when the order used by the last frame began being sorted
 
         func attach(to view: MTKView) {
             self.view = view
@@ -189,12 +201,15 @@ struct PhotoView: UIViewRepresentable {
             loading?.cancel()
             renderer = nil
             guard let device = view?.device else { DispatchQueue.main.async { onLoad(false) }; return }
+            let sorts = sorts
             loading = Task { [weak self] in
                 do {
                     let (ready, top) = try await Task.detached(priority: .userInitiated) {
                         let r = try SplatRenderer(device: device, colorFormat: .bgra8Unorm, depthFormat: .invalid,
                                                   sampleCount: 1, maxViewCount: 1, maxSimultaneousRenders: 3,
                                                   clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1))
+                        r.onSortStart = { sorts.start() }
+                        r.onSortComplete = { _ in sorts.finish() }
                         // already stored in a good drawing order, so no need to sort it here
                         let parts = try SplatFile.chunks(file, device: device)
                         if parts.room.splatCount > 0 { await r.addChunk(parts.room, sortByLocality: false) }
@@ -488,8 +503,11 @@ struct PhotoView: UIViewRepresentable {
             advance(Float(min(now - lastDraw, 0.1)))
             lastDraw = now
             updateTop()
-            // Still camera, nothing to do: saves battery. The extra second lets the depth sort catch up.
-            if drawn != eye || stride > 0 { lastChange = now } else if now - lastChange > 1 { return }
+            // Still camera, nothing to do: saves battery. First the splats must have been drawn in the right
+            // order for this view: they're sorted in the background, which can take a while.
+            if drawn != eye || stride > 0 { lastChange = now }
+            let settled = drawnSort > lastChange + 0.05 || now - lastChange > 15
+            if now - lastChange > 1, settled { return }
             let size = view.drawableSize
             guard let renderer, renderer.isReadyToRender, size.width > 0, size.height > 0,
                   let drawable = view.currentDrawable, let buffer = queue?.makeCommandBuffer() else { return }
@@ -501,10 +519,12 @@ struct PhotoView: UIViewRepresentable {
                 viewport: MTLViewport(originX: 0, originY: 0, width: Double(size.width), height: Double(size.height), znear: 0, zfar: 1),
                 projectionMatrix: projection, viewMatrix: eye.viewMatrix,
                 screenSize: SIMD2(Int(size.width), Int(size.height)))
+            let order = sorts.latest
             let shown = (try? renderer.render(viewports: [viewport], colorTexture: drawable.texture, colorStoreAction: .store,
                                               depthTexture: nil, rasterizationRateMap: nil, renderTargetArrayLength: 0,
                                               accessTimeout: 0, sortTimeout: 0, to: buffer)) ?? false
             if shown {
+                drawnSort = order
                 // not when the camera is inside it (its own eyes, or walking through)
                 if let stage, let b = body, eye.p.z > 2 || simd_distance(b.p, SIMD2(eye.p.x, eye.p.y)) > 0.55 {
                     stage.pose(at: b.p, yaw: b.yaw, phase: phase, amount: stride)

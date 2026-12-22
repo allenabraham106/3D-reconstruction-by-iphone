@@ -33,17 +33,17 @@ jobs:
           put("@State private var mode: ViewMode = .threeD", "@State private var mode: ViewMode = .photo")
           put("        .task(id: photoWanted) {", """        .task(id: photoReady) {
                       guard photoReady else { return }
-                      try? await Task.sleep(for: .seconds(8)); fputs("SHOT standing\\n", stderr)
+                      try? await Task.sleep(for: .seconds(12)); fputs("SHOT standing\\n", stderr)
                       command = MapCommand(kind: .locateRobot)
-                      try? await Task.sleep(for: .seconds(8)); fputs("SHOT behind\\n", stderr)
+                      try? await Task.sleep(for: .seconds(12)); fputs("SHOT behind\\n", stderr)
                       angle = .above
-                      try? await Task.sleep(for: .seconds(8)); fputs("SHOT above\\n", stderr)
+                      try? await Task.sleep(for: .seconds(12)); fputs("SHOT above\\n", stderr)
                       command = MapCommand(kind: .flyThrough)
-                      try? await Task.sleep(for: .seconds(4)); fputs("SHOT above-walking\\n", stderr)
+                      try? await Task.sleep(for: .seconds(10)); fputs("SHOT above-walking\\n", stderr)
                       angle = .behind
                       try? await Task.sleep(for: .seconds(10)); fputs("SHOT behind-walking\\n", stderr)
                       angle = .eyes
-                      try? await Task.sleep(for: .seconds(3)); fputs("SHOT eyes\\n", stderr)
+                      try? await Task.sleep(for: .seconds(10)); fputs("SHOT eyes\\n", stderr)
                       try? await Task.sleep(for: .seconds(3)); fputs("SHOT end\\n", stderr)
                   }
                   .task(id: photoWanted) {""")
