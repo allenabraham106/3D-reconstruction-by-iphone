@@ -16,7 +16,9 @@ The app connects to http://<robot>:8770 and can:
     GET  /map/occupancy.png      the nav2 floor map (?style=mono for the app's paper look)
     GET  /map/topdown.png        photo-like top-down view of the scan, aligned with the grid
     GET  /map/cloud.ply          the coloured 3D scan for the app's 3D map (walls cut at 1.4 m, <= 400k points)
-    GET  /map/path.json          the scan route: keyframe camera positions, in order
+    GET  /map/path.json          the scan route: keyframe camera positions in order, and where each one looked
+    GET  /map/splat              the photoreal view (.splat, map frame), if robot_link.splat added one; /status
+                                 lists it as "splat": {id, bytes}, null when there is none
     GET  /camera/stream          live view from the robot's camera (MJPEG, ~10 fps, <= 960 px wide)
     GET  /camera/snapshot.jpg    one frame from the robot's camera
     GET  /robot/model            this robot's 3D model for the app (from --robot-urdf / --robot-model);
@@ -47,9 +49,11 @@ import os
 # any of them is imported.
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 import argparse
+import hashlib
 import json
 import math
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -388,7 +392,19 @@ class RobotLink:
                 "camera": self.camera.description, "ros": self.publisher is not None,
                 "live": {"available": type(self.camera) is not Camera, "viewers": self.frames.viewers,
                          "fps": round(self.frames.measured_fps, 1), "size": list(self.frames.size)},
-                "grid": info, "last": self.last, "job": self.job}
+                "grid": info, "last": self.last, "job": self.job, "splat": self.splat_info()}
+
+    def splat_path(self) -> Path | None:
+        p = self.maps_root / self.active / "robot" / "splat.splat" if self.active else None
+        return p if p and p.is_file() else None
+
+    def splat_info(self) -> dict | None:
+        """Size and an id that changes with the file, so the app downloads each splat once."""
+        p = self.splat_path()
+        if p is None:
+            return None
+        st = p.stat()
+        return {"id": hashlib.md5(f"{self.active}/{st.st_size}/{st.st_mtime_ns}".encode()).hexdigest(), "bytes": st.st_size}
 
     PRIOR_MAX_AGE = 30.0  # s: how long a previous fix is trusted as the next one's prior
 
@@ -523,7 +539,8 @@ class RobotLink:
         if not self.active:
             raise FileNotFoundError("no map")
         cams = json.loads((self.maps_root / self.active / "robot" / "cameras_metric.json").read_text())
-        return {"map": self.active, "points": [[round(float(v), 3) for v in c["C"]] for c in cams]}
+        return {"map": self.active, "points": [[round(float(v), 3) for v in c["C"]] for c in cams],
+                "looks": [[round(float(v), 4) for v in c["R"][2]] for c in cams]}   # unit view directions
 
     def ingest_upload(self, name: str, zip_path: Path) -> None:
         """Unzip a capture, reconstruct it and build its relocalization map, in the background."""
@@ -568,6 +585,20 @@ def make_handler(link: RobotLink):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def _send_file(self, path: Path | None, ctype: str) -> None:
+            """Streams a big file instead of loading it all."""
+            if path is None:
+                raise FileNotFoundError("this map has no photo view (see robot_link/splat.py)")
+            with open(path, "rb") as f:
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(os.fstat(f.fileno()).st_size))
+                self.end_headers()
+                try:
+                    shutil.copyfileobj(f, self.wfile, 1 << 18)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass   # the app closed the map
 
         def _json(self, code: int, obj) -> None:
             self._send(code, json.dumps(obj).encode(), "application/json")
@@ -625,6 +656,8 @@ def make_handler(link: RobotLink):
                     return self._send(200, link.robot_model.read_bytes(), "application/octet-stream")
                 if u.path == "/map/cloud.ply":
                     return self._send(200, link.cloud_ply(), "application/octet-stream")
+                if u.path == "/map/splat":
+                    return self._send_file(link.splat_path(), "application/octet-stream")
                 if u.path == "/map/path.json":
                     return self._json(200, link.scan_path())
                 if u.path == "/map/topdown.png":

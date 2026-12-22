@@ -319,6 +319,71 @@ class RobotLinkTests(unittest.TestCase):
         np.testing.assert_allclose(world_from_base[:3, 0], [1, 0, 0], atol=1e-9)  # base x points along +X
         np.testing.assert_allclose(world_from_base[:3, 2], [0, 0, 1], atol=1e-9)  # base z is up
 
+    def test_photo_view_splat(self):
+        """A splat trained in a turned, shifted, wrongly scaled frame lands in the map, colours and all."""
+        import struct
+        from robot_link import splat
+        cams = json.loads((self.out / "robot" / "cameras_metric.json").read_text())
+        rng = np.random.default_rng(0)
+        q = np.array([0.8, 0.2, -0.5, 0.27]); q /= np.linalg.norm(q)
+        A, s, t = splat.quat_to_rot(q[None])[0], 0.7, np.array([1.0, -2.0, 0.5])   # map -> splat frame
+        blob = struct.pack("<Q", len(cams))
+        for i, c in enumerate(cams):
+            Rm, C = np.array(c["R"]), np.array(c["C"])
+            Rs = Rm @ A.T
+            ts = -Rs @ (s * A @ C + t)
+            blob += struct.pack("<I7dI", i, *splat.rot_to_quat(Rs), *ts, 1) + c["name"].encode() + b"\0"
+            blob += struct.pack("<Q", 2) + bytes(48)                                 # two 2D points to skip
+        images = self.root / "images.bin"
+        images.write_bytes(blob)
+        R0, C0 = np.array(cams[0]["R"]), np.array(cams[0]["C"])
+        X = C0 + (rng.uniform([-.3, -.3, 1], [.3, .3, 2], (500, 3))) @ R0            # in front of camera 0
+        qm = rng.normal(size=(500, 4)); qm /= np.linalg.norm(qm, axis=1, keepdims=True)
+        size = rng.uniform(0.01, 0.05, (500, 3))
+        rot = np.array([splat.rot_to_quat(A @ m) for m in splat.quat_to_rot(qm)])
+        rgb = rng.uniform(0.1, 0.9, (500, 3))
+        cols = {**{k: (s * X @ A.T + t)[:, i] for i, k in enumerate("xyz")},
+                **{f"f_dc_{i}": (rgb[:, i] - 0.5) / splat.SH0 for i in range(3)}, "opacity": np.full(500, 2.0),
+                **{f"scale_{i}": np.log(size[:, i] * s) for i in range(3)}, **{f"rot_{i}": rot[:, i] for i in range(4)}}
+        ply = self.root / "export.ply"
+        ply.write_bytes(("ply\nformat binary_little_endian 1.0\nelement vertex 500\n" + "".join(
+            f"property float {k}\n" for k in cols) + "end_header\n").encode() + np.stack(list(cols.values()), 1).astype("<f4").tobytes())
+        try:
+            dst = splat.build(self.out, ply, images, max_splats=400)
+            g = np.frombuffer(dst.read_bytes(), [("xyz", "<f4", 3), ("scale", "<f4", 3), ("rgba", "u1", 4), ("rot", "u1", 4)])
+            self.assertEqual(len(g), 400)
+            d = np.linalg.norm(g["xyz"][:, None] - X[None], axis=2)
+            j = d.argmin(1)
+            self.assertLess(d.min(1).max(), 1e-3)
+            self.assertLess(np.abs(g["scale"] - size[j]).max(), 1e-3)
+            self.assertLess(np.abs(g["rgba"][:, :3] / 255 - rgb[j]).max(), 0.005)
+            qg = g["rot"].astype(float) - 128
+            qg /= np.linalg.norm(qg, axis=1, keepdims=True)
+            self.assertGreater(np.abs((qg * qm[j]).sum(1)).min(), 0.999)
+
+            link = server.RobotLink(self.root, "Pioneer", server.Camera(), None, self.root / "captures")
+            info = link.status()["splat"]
+            self.assertEqual(info["bytes"], 400 * 32)
+            look = np.array(link.scan_path()["looks"][0])
+            self.assertAlmostEqual(float(np.linalg.norm(look)), 1, places=3)
+            self.assertGreater(((X - C0) @ look).min(), 0.9)                         # looks at the points
+            httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(link))
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            try:
+                url = f"http://127.0.0.1:{httpd.server_port}/map/splat"
+                with urllib.request.urlopen(url) as r:
+                    self.assertEqual(r.read(), dst.read_bytes())
+                dst.unlink()
+                self.assertIsNone(link.status()["splat"])
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(url)
+                self.assertEqual(ctx.exception.code, 404)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+        finally:
+            (self.out / "robot" / "splat.splat").unlink(missing_ok=True)
+
     def test_http_server(self):
         img, C, _ = self.queries[0]
         robot_img = self.root / "robot_cam.jpg"

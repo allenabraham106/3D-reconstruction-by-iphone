@@ -4,12 +4,18 @@ name: PhoneScan
 options:
   bundleIdPrefix: com.allenabraham
   deploymentTarget:
-    iOS: "17.0"
+    iOS: "18.0"
+packages:
+  MetalSplatter:
+    url: https://github.com/scier/MetalSplatter.git
+    exactVersion: 1.0.1
 targets:
   PhoneScan:
     type: application
     platform: iOS
     sources: [PhoneScan]
+    dependencies:
+      - package: MetalSplatter
     info:
       path: Info.plist
     settings:

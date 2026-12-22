@@ -13,6 +13,8 @@ final class PhoneFollow: ObservableObject {
     /// Where the phone is in the robot map: metres, z up, yaw = view direction CCW from +x (radians).
     struct MapPose: Equatable {
         var x: Float, y: Float, z: Float, yaw: Float
+        /// Up (+) or down from level, radians.
+        var pitch: Float
     }
 
     @Published private(set) var pose: MapPose?
@@ -120,7 +122,8 @@ final class PhoneFollow: ObservableObject {
         let a = SIMD3(T.columns.3.x, T.columns.3.y, T.columns.3.z)
         let xy = rotate(SIMD2(a.x, -a.z), tie.theta) + tie.t
         if let h = heading(T) { lastYaw = h + tie.theta }
-        return MapPose(x: xy.x, y: xy.y, z: a.y + tie.dz, yaw: lastYaw)
+        return MapPose(x: xy.x, y: xy.y, z: a.y + tie.dz, yaw: lastYaw,
+                       pitch: asin(min(1, max(-1, -T.columns.2.y))))
     }
 
     /// Heading of the camera's view direction across the floor, or nil when it points almost

@@ -217,8 +217,10 @@ struct MapScreen: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage(CaptureSettings.Key.robotURL) private var robotURL = "http://pioneer.local:8770"
 
-    enum ViewMode: Hashable { case threeD, top }
+    enum ViewMode: Hashable { case threeD, top, photo }
     @State private var mode: ViewMode = .threeD
+    @State private var photoReady = false
+    @State private var photoProblem: String?
     @State private var bigInset = false
     @State private var command: MapCommand?
     @State private var showCapture = false
@@ -241,7 +243,20 @@ struct MapScreen: View {
             }
         }
         .background(Theme.paper)
-        .onChange(of: mode) { _, m in command = MapCommand(kind: m == .top ? .topDown : .recenter) }
+        .onChange(of: mode) { _, m in
+            photoReady = false
+            if m != .photo { command = MapCommand(kind: m == .top ? .topDown : .recenter) }
+        }
+        .onChange(of: robot.status?.splat) { _, s in
+            photoReady = false
+            if s == nil, mode == .photo { mode = .threeD }
+        }
+        .task(id: photoWanted) {
+            guard photoWanted != nil else { return }
+            photoProblem = nil
+            let problem = await robot.loadPhoto(robotURL)
+            if !Task.isCancelled { photoProblem = problem }
+        }
         .onChange(of: robot.status?.map) { _, _ in follow.clear() }
         .onDisappear { if !showCapture && !showLive { follow.stop() } }
         .fullScreenCover(isPresented: $showCapture) { CaptureView() }
@@ -257,22 +272,70 @@ struct MapScreen: View {
                     Image(systemName: "chevron.down").font(.system(size: 15, weight: .semibold))
                     Text("Map").font(.system(size: 17, weight: .semibold))
                 }
-                .foregroundStyle(Theme.ink)
+                .foregroundStyle(mode == .photo ? .white : Theme.ink)
+                .shadow(color: .black.opacity(mode == .photo ? 0.6 : 0), radius: 4)
                 .padding(.vertical, 8).padding(.trailing, 8)
             }
             .buttonStyle(.plain)
             Spacer()
-            Segmented(options: [(ViewMode.threeD, "3D"), (ViewMode.top, "Top")], selection: $mode)
-                .frame(width: 130)
+            Segmented(options: [(ViewMode.threeD, "3D"), (ViewMode.top, "Top")]
+                      + (robot.status?.splat == nil ? [] : [(ViewMode.photo, "Photo")]), selection: $mode)
+                .frame(width: robot.status?.splat == nil ? 130 : 200)
                 .opacity(robot.cloud == nil ? 0 : 1)
         }
+    }
+
+    /// The photo view to fetch, while its tab is open.
+    private var photoWanted: String? { mode == .photo ? robot.status?.splat?.id : nil }
+
+    private var photoFile: URL? {
+        guard let p = robot.photo, p.id == robot.status?.splat?.id else { return nil }
+        return p.file
+    }
+
+    /// Standing inside the scan, photoreal.
+    private var photoView: some View {
+        ZStack {
+            Color.black
+            if let file = photoFile {
+                PhotoView(file: file, route: robot.scanPath, looks: robot.scanLooks, you: follow.pose,
+                          following: follow.isFollowing, robot: robot.status?.last["robot"],
+                          free: robot.freeSpace, command: command) { ok in
+                    photoReady = ok
+                    photoProblem = ok ? nil : "This phone couldn't open the photo view."
+                }
+            }
+            if let photoProblem {
+                Text(photoProblem)
+                    .font(.footnote).foregroundStyle(.white.opacity(0.85))
+                    .multilineTextAlignment(.center).padding(.horizontal, 48)
+            } else if !photoReady {
+                VStack(spacing: 10) {
+                    ProgressView().tint(.white)
+                    Text(photoFile == nil
+                         ? "Getting the photo view (\((robot.status?.splat?.bytes ?? 0) / 1_000_000) MB)…" : "Opening the room…")
+                        .font(.footnote).foregroundStyle(.white.opacity(0.8))
+                }
+            } else if !follow.isFollowing {
+                Text("Drag to look · tap the floor to walk")
+                    .font(.caption.weight(.medium)).foregroundStyle(.white)
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(.black.opacity(0.45), in: Capsule())
+                    .frame(maxHeight: .infinity, alignment: .bottom)
+                    .padding(.bottom, 44)
+                    .allowsHitTesting(false)
+            }
+        }
+        .padding(.bottom, 220)          // the card covers the rest
     }
 
     @ViewBuilder
     private var map: some View {
         ZStack {
             MapBackdrop()
-            if let cloud = robot.cloud, !cloud.points.isEmpty {
+            if mode == .photo {
+                photoView
+            } else if let cloud = robot.cloud, !cloud.points.isEmpty {
                 Map3DView(cloud: cloud, path: robot.scanPath,
                           robot: robot.status?.last["robot"], phone: robot.status?.last["phone"],
                           you: follow.pose, free: robot.freeSpace, command: command, robotModel: robot.robotModel)
@@ -318,7 +381,7 @@ struct MapScreen: View {
         VStack(spacing: 10) {
             RoundButton(symbol: "location", label: "Find Pioneer") { command = MapCommand(kind: .locateRobot) }
             RoundButton(symbol: "arrow.up.and.down.and.arrow.left.and.right", label: "Recenter") {
-                mode = .threeD
+                if mode == .top { mode = .threeD }
                 command = MapCommand(kind: .recenter)
             }
             RoundButton(symbol: "airplane", label: "Fly through the scan") { command = MapCommand(kind: .flyThrough) }

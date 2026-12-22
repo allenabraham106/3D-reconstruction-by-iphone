@@ -23,7 +23,7 @@ Gaussian splatting from `transforms.json`. Both stay metric and gravity-aligned,
 poses come from the camera + IMU. `arkit_points.ply` gives splatting a real-scale starting cloud.
 Only `tools/fuse_depth.py` needs LiDAR.
 
-Requires iOS 17 or later and Xcode 16 or later.
+Requires iOS 18 or later and Xcode 16.3 or later. The first build downloads [MetalSplatter](https://github.com/scier/MetalSplatter) (MIT), which draws the photo view; if Xcode then says the Metal Toolchain is missing, run `xcodebuild -downloadComponent MetalToolchain` once. Run builds the Release version, because sorting a million splats is too slow in Debug; for breakpoints, switch it in Product > Scheme > Edit Scheme > Run.
 
 ## Screens
 

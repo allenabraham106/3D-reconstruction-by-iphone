@@ -47,6 +47,12 @@ final class RobotLink: ObservableObject {
         let fps: Double?
     }
 
+    /// The map's photo view (a Gaussian splat), if it has one.
+    struct SplatInfo: Codable, Equatable {
+        let id: String
+        let bytes: Int
+    }
+
     struct Status: Codable, Equatable {
         let name: String
         let robot: RobotInfo?
@@ -58,6 +64,7 @@ final class RobotLink: ObservableObject {
         let grid: Grid?
         let last: [String: Pose]
         let job: Job
+        let splat: SplatInfo?
     }
 
     enum Connection: Equatable { case unknown, connecting, connected, failed(String) }
@@ -72,6 +79,10 @@ final class RobotLink: ObservableObject {
     /// The coloured 3D scan (ceiling removed) and the route it was scanned along, for the 3D map.
     @Published private(set) var cloud: PointCloud?
     @Published private(set) var scanPath: [SIMD3<Float>] = []
+    /// Where each camera on that route looked (unit vectors); empty from an older robot link.
+    @Published private(set) var scanLooks: [SIMD3<Float>] = []
+    /// The downloaded photo view and the id it belongs to.
+    @Published private(set) var photo: (id: String, file: URL)?
     @Published private(set) var loadingMap = false
     /// The connected robot's model (.robot bytes) and its id; nil means "draw the built-in Pioneer".
     @Published private(set) var robotModel: (id: String, data: Data)?
@@ -112,7 +123,7 @@ final class RobotLink: ObservableObject {
 
     private func loadMapImage(_ url: URL, map: String?) async {
         mapImageFor = map
-        guard map != nil else { mapImage = nil; topdownImage = nil; cloud = nil; scanPath = []; freeSpace = nil; return }
+        guard map != nil else { mapImage = nil; topdownImage = nil; cloud = nil; scanPath = []; scanLooks = []; freeSpace = nil; return }
         loadingMap = true
         defer { loadingMap = false }
         var cloudReq = URLRequest(url: url.appendingPathComponent("map/cloud.ply"))
@@ -123,10 +134,11 @@ final class RobotLink: ObservableObject {
         } else {
             cloud = nil
         }
-        struct PathResponse: Decodable { let points: [[Float]] }
+        struct PathResponse: Decodable { let points: [[Float]]; let looks: [[Float]]? }
         if let (data, _) = try? await URLSession.shared.data(from: url.appendingPathComponent("map/path.json")),
            let r = try? JSONDecoder().decode(PathResponse.self, from: data) {
             scanPath = r.points.compactMap { $0.count == 3 ? SIMD3($0[0], $0[1], $0[2]) : nil }
+            scanLooks = (r.looks ?? []).compactMap { $0.count == 3 ? SIMD3($0[0], $0[1], $0[2]) : nil }
         }
         if var comps = URLComponents(url: url.appendingPathComponent("map/occupancy.png"), resolvingAgainstBaseURL: false) {
             comps.queryItems = [URLQueryItem(name: "style", value: "mono")]
@@ -140,6 +152,31 @@ final class RobotLink: ObservableObject {
         if let (data, _) = try? await URLSession.shared.data(from: url.appendingPathComponent("map/topdown.png")) {
             topdownImage = UIImage(data: data)
         }
+    }
+
+    /// Downloads the photo view the first time it's opened and keeps it in Caches.
+    /// Returns what went wrong, or nil.
+    func loadPhoto(_ urlString: String) async -> String? {
+        guard let info = status?.splat, let url = base(urlString), photo?.id != info.id else { return nil }
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Splats", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("\(info.id).splat")
+        func isWhole(_ u: URL) -> Bool { (try? u.resourceValues(forKeys: [.fileSizeKey]))?.fileSize == info.bytes }
+        if !isWhole(file) {
+            var req = URLRequest(url: url.appendingPathComponent("map/splat"))
+            req.timeoutInterval = 60
+            guard let (tmp, resp) = try? await URLSession.shared.download(for: req),
+                  (resp as? HTTPURLResponse)?.statusCode == 200, isWhole(tmp) else {
+                return "The photo view didn't download. Check the Wi-Fi and try again."
+            }
+            try? FileManager.default.removeItem(at: file)
+            guard (try? FileManager.default.moveItem(at: tmp, to: file)) != nil else {
+                return "The photo view couldn't be saved. Is the phone out of storage?"
+            }
+        }
+        photo = (info.id, file)
+        return nil
     }
 
     /// Downloads the robot's model once per id and keeps it in Caches, so reconnecting is instant.
