@@ -317,8 +317,8 @@ struct MapScreen: View {
                          ? "Getting the photo view (\((robot.status?.splat?.bytes ?? 0) / 1_000_000) MB)…" : "Opening the room…")
                         .font(.footnote).foregroundStyle(.white.opacity(0.8))
                 }
-            } else if angle == .above || !follow.isFollowing {
-                Text(angle == .above ? "Drag to turn · pinch to zoom" : "Drag to look · tap the floor to walk")
+            } else if angle != .eyes || !follow.isFollowing {
+                Text(angle == .above || follow.isFollowing ? "Drag to turn · pinch to zoom · two fingers to move" : "Drag to look · tap the floor to walk")
                     .font(.caption.weight(.medium)).foregroundStyle(.white)
                     .padding(.horizontal, 12).padding(.vertical, 6)
                     .background(.black.opacity(0.45), in: Capsule())
@@ -416,6 +416,8 @@ struct MapScreen: View {
                            color: follow.isFollowing ? Theme.good : Theme.accent).padding(.top, 6)
                 Text(!follow.isFollowing
                      ? "Your last position, in the blue ring. Tap Follow me to track again."
+                     : !robot.isConnected
+                     ? "Lost the computer. Still following with the phone alone."
                      : follow.walked < 0.3
                      ? "Walk around: \(robot.pioneerName) moves and turns with your phone."
                      : String(format: "Following your phone · walked %.1f m", follow.walked))
@@ -452,20 +454,21 @@ struct MapScreen: View {
     @ViewBuilder
     private func buttonsRow(_ state: PioneerState) -> some View {
         switch state {
+        case _ where follow.isFollowing:                     // even if the connection drops
+            Tile(title: "Stop following", symbol: "stop.fill", prominent: true) { follow.stop() }
+            Tile(title: "Send scan", symbol: "square.and.arrow.up",
+                 busy: robot.busy?.hasPrefix("Sending") == true) { showSendPicker = true }
+                .disabled(library.items.isEmpty || !robot.isConnected || state == .building)
         case .offline, .noMap, .building:
             Tile(title: "Scan room", symbol: "viewfinder", prominent: true) { showCapture = true }
             Tile(title: "Send scan", symbol: "square.and.arrow.up",
                  busy: robot.busy?.hasPrefix("Sending") == true || state == .building) { showSendPicker = true }
                 .disabled(library.items.isEmpty || !robot.isConnected || state == .building)
         case .ready, .localizing, .localized, .failed:
-            if follow.isFollowing {
-                Tile(title: "Stop following", symbol: "stop.fill", prominent: true) { follow.stop() }
-            } else {
-                Tile(title: follow.pose != nil ? "Follow me" : state == .localized ? "Localize again" : "Localize",
-                     symbol: follow.pose != nil ? "figure.walk" : "scope",
-                     prominent: true, busy: state == .localizing || follow.isStarting) { toggleFollow() }
+            Tile(title: follow.pose != nil ? "Follow me" : state == .localized ? "Localize again" : "Localize",
+                 symbol: follow.pose != nil ? "figure.walk" : "scope",
+                 prominent: true, busy: state == .localizing || follow.isStarting) { toggleFollow() }
                 .disabled(!robot.canLocalize)
-            }
             Tile(title: "Send scan", symbol: "square.and.arrow.up",
                  busy: robot.busy?.hasPrefix("Sending") == true) { showSendPicker = true }
                 .disabled(library.items.isEmpty)

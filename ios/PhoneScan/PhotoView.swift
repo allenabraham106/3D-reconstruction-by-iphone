@@ -173,6 +173,10 @@ struct PhotoView: UIViewRepresentable {
         /// The view from above circles this spot: the humanoid, or the middle of the scan.
         private var pivot: SIMD2<Float>?
         private var turn: Float = 0, tilt: Float = 0.95, distance: Float = 4.4
+        /// Two fingers moved the view this far off the humanoid.
+        private var shift: SIMD2<Float> = .zero
+        /// Dragged while following from behind: the camera circles the humanoid where the hand put it, until Recenter.
+        private var hand: (turn: Float, tilt: Float, distance: Float)?
         private var top: ChunkID?                        // ceiling and upper walls
         private var topOpen = false
         private var tour: [(at: Float, eye: Eye)] = []   // seconds from its start
@@ -198,7 +202,11 @@ struct PhotoView: UIViewRepresentable {
             look.maximumNumberOfTouches = 1
             let tap = UITapGestureRecognizer(target: self, action: #selector(onTap(_:)))
             let pinch = UIPinchGestureRecognizer(target: self, action: #selector(onPinch(_:)))
-            [look, tap, pinch].forEach(view.addGestureRecognizer)
+            let slide = UIPanGestureRecognizer(target: self, action: #selector(onSlide(_:)))
+            slide.minimumNumberOfTouches = 2
+            slide.delegate = self
+            pinch.delegate = self
+            [look, tap, pinch, slide].forEach(view.addGestureRecognizer)
         }
 
         /// Reads the file away from the main thread, then shows it.
@@ -253,6 +261,8 @@ struct PhotoView: UIViewRepresentable {
         func setAngle(_ a: PhotoAngle) {
             guard a != angle else { return }
             angle = a
+            hand = nil
+            shift = .zero
             goal = nil
             switch a {
             case .above:
@@ -268,7 +278,7 @@ struct PhotoView: UIViewRepresentable {
         /// Looking down at the humanoid (or the room) from outside, ceiling off.
         private func aerialCamera(_ dt: Float) {
             let middle: SIMD2<Float> = route.isEmpty ? .zero : route.reduce(SIMD2<Float>.zero) { $0 + SIMD2($1.x, $1.y) } / Float(route.count)
-            let want = body?.p ?? middle
+            let want = (body?.p ?? middle) + shift
             let now = pivot.map { $0 + (want - $0) * (1 - exp(-dt / 0.3)) } ?? want
             pivot = now
             let c = cos(tilt), dir = SIMD3(cos(turn) * c, sin(turn) * c, -sin(tilt))
@@ -290,6 +300,8 @@ struct PhotoView: UIViewRepresentable {
         func run(_ kind: MapCommand.Kind) {
             tour = []
             goal = nil
+            hand = nil
+            shift = .zero
             switch kind {
             case .recenter:
                 if angle == .above { (turn, tilt, distance) = (eye.yaw, 0.95, 4.4) } else { goal = start }
@@ -369,12 +381,42 @@ struct PhotoView: UIViewRepresentable {
 
         /// Glides toward the chase view, always turned to the humanoid.
         private func chaseCamera(_ dt: Float) {
-            guard let b = body, let c = chaseEye(b) else { return }
-            let p = eye.p + (c.p - eye.p) * (1 - exp(-dt / 0.45))
+            guard let b = body else { return }
+            if let hand { return handCamera(b.p, hand, dt) }
+            guard let c = chaseEye(b) else { return }
+            // Round the humanoid, not through it: when it turns back, the camera has to change sides.
+            let from = SIMD2(eye.p.x, eye.p.y) - b.p, to = SIMD2(c.p.x, c.p.y) - b.p
+            let near = simd_length(from), f = 1 - exp(-dt / 0.45)
+            var p = eye.p + (c.p - eye.p) * f
+            if near > 0.05, near < 4 {
+                let a = atan2(from.y, from.x), most = 1.8 * dt
+                let swing = min(most, max(-most, remainder(atan2(to.y, to.x) - a, 2 * .pi) * f))
+                let r = max(near + (simd_length(to) - near) * f, min(1.1, near + 1.5 * dt))
+                (p.x, p.y) = (b.p.x + r * cos(a + swing), b.p.y + r * sin(a + swing))
+            }
             let toward = SIMD2(b.p.x - p.x, b.p.y - p.y)
             guard simd_length(toward) > 0.3 else { eye.p = p; return }
             let look = Eye(p: p, at: SIMD3(b.p.x, b.p.y, 0.95))
             eye = Eye(p: p, yaw: eye.yaw, pitch: eye.pitch).moved(toward: look, by: 1 - exp(-dt / 0.25))
+        }
+
+        /// The view the fingers chose, moving along with the humanoid.
+        private func handCamera(_ at: SIMD2<Float>, _ h: (turn: Float, tilt: Float, distance: Float), _ dt: Float) {
+            let c = cos(h.tilt), dir = SIMD3(cos(h.turn) * c, sin(h.turn) * c, -sin(h.tilt))
+            let focus = SIMD3(at.x + shift.x, at.y + shift.y, 0.95)
+            var p = focus - dir * h.distance
+            p.z = max(p.z, 0.2)
+            eye = eye.moved(toward: Eye(p: p, at: focus), by: 1 - exp(-dt / 0.12))
+        }
+
+        /// Takes over the chase camera from where it is.
+        private func takeHand() -> Bool {
+            guard following, angle == .behind, let b = body else { return false }
+            if hand == nil {
+                let d = SIMD3(b.p.x, b.p.y, 0.95) - eye.p
+                hand = (atan2(d.y, d.x), atan2(-d.z, simd_length(SIMD2(d.x, d.y))), min(9, max(1, simd_length(d))))
+            }
+            return true
         }
 
         /// The scan route again, with the shake smoothed out, at an easy walking and turning speed.
@@ -458,6 +500,11 @@ struct PhotoView: UIViewRepresentable {
                 tilt = min(1.5, max(0.5, tilt + Float(d.y) * 0.006))
                 return
             }
+            if takeHand() {
+                hand?.turn += Float(d.x) * 0.008
+                hand?.tilt = min(1.5, max(-0.3, (hand?.tilt ?? 0) + Float(d.y) * 0.006))
+                return
+            }
             guard !following else { return }
             tour = []
             goal = nil
@@ -472,6 +519,11 @@ struct PhotoView: UIViewRepresentable {
                 g.scale = 1
                 return
             }
+            if takeHand() {
+                hand?.distance = min(9, max(1, (hand?.distance ?? 2.2) / Float(max(g.scale, 0.1))))
+                g.scale = 1
+                return
+            }
             guard !following else { return }
             tour = []
             goal = nil
@@ -481,6 +533,34 @@ struct PhotoView: UIViewRepresentable {
             guard let ok = clearSpot(near: to, reach: 0.3) else { return }
             eye.p.x = ok.x
             eye.p.y = ok.y
+        }
+
+        /// Two fingers slide the room under the camera.
+        @objc private func onSlide(_ g: UIPanGestureRecognizer) {
+            guard let view, view.bounds.height > 0 else { return }
+            let d = g.translation(in: view)
+            g.setTranslation(.zero, in: view)
+            let free = !following && angle != .above
+            guard angle == .above || free || takeHand() else { return }
+            let away = angle == .above ? distance : hand?.distance ?? 2.5
+            let k = 2 * tan(Self.fovY / 2) * away / Float(view.bounds.height)
+            let ahead = SIMD2(cos(eye.yaw), sin(eye.yaw)), right = SIMD2(ahead.y, -ahead.x)
+            let move = ahead * (Float(d.y) * k) - right * (Float(d.x) * k)
+            if free {
+                tour = []
+                goal = nil
+                guard let ok = clearSpot(near: SIMD2(eye.p.x, eye.p.y) + move, reach: 0.3) else { return }
+                (eye.p.x, eye.p.y) = (ok.x, ok.y)
+            } else {
+                shift += move
+                let far = simd_length(shift)
+                if far > 8 { shift *= 8 / far }
+            }
+        }
+
+        /// Pinching and sliding with the same two fingers.
+        func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            g.numberOfTouches >= 2 || other.numberOfTouches >= 2
         }
 
         /// Walk to the spot on the floor that was tapped.

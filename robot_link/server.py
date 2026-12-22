@@ -948,6 +948,8 @@ def main() -> None:
     name = a.name or (_model_info(model)["name"] if model else None) or "Pioneer"
     link = RobotLink(a.maps, name, cam, pub, a.captures, model, not a.no_photo)
     atexit.register(link.stop_children)
+    if sys.platform == "darwin":  # a Mac that dozes off drops the phone, and stops a scan half way
+        subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))      # so closing the Mac app stops the training too
     httpd = ThreadingHTTPServer((a.host, a.port), make_handler(link))
     print(f"[robot_link] {name} on http://{a.host}:{a.port}  map={link.active}  camera={cam.description}"

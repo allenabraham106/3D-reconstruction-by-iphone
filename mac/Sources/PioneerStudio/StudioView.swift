@@ -1,9 +1,11 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct StudioView: View {
     @ObservedObject var studio: Studio
     @State private var copied = false
+    @State private var choosing = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
@@ -23,6 +25,9 @@ struct StudioView: View {
         .frame(width: 520, alignment: .topLeading)
         .frame(minHeight: 560, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
+        .fileImporter(isPresented: $choosing, allowedContentTypes: [.zip]) { result in
+            if case .success(let file) = result { Task { await studio.add(file) } }
+        }
     }
 
     private var header: some View {
@@ -72,7 +77,13 @@ struct StudioView: View {
 
     private var scans: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Your scans").font(.title3.weight(.semibold))
+            HStack {
+                Text("Your scans").font(.title3.weight(.semibold))
+                Spacer()
+                Button(studio.isAdding ? "Adding…" : "Add a scan…") { choosing = true }
+                    .help("A scan's .zip, saved or AirDropped from Pioneer Home")
+                    .disabled(studio.isAdding || studio.isWorking || studio.server != .running)
+            }
             if studio.scans.isEmpty {
                 Text("None yet. Scan a room with Pioneer Home, then tap Send scan.").foregroundStyle(.secondary)
             }

@@ -143,6 +143,31 @@ final class Studio: ObservableObject {
         await refresh()
     }
 
+    @Published private(set) var isAdding = false
+
+    /// Takes a scan's .zip straight from this Mac, the same way the phone sends one.
+    func add(_ file: URL) async {
+        guard !isAdding else { return }
+        isAdding = true
+        defer { isAdding = false }
+        let kept = file.deletingPathExtension().lastPathComponent.map { c in
+            c.isASCII && (c.isLetter || c.isNumber || "-_.".contains(c)) ? String(c) : "_"
+        }.joined()
+        let stem = kept.isEmpty ? "scan" : kept
+        var name = stem, n = 2
+        while scans.contains(where: { $0.name == name }) { name = "\(stem)-\(n)"; n += 1 }     // never over an existing map
+        var r = URLRequest(url: url.appendingPathComponent("upload"))
+        r.httpMethod = "POST"
+        r.timeoutInterval = 900
+        r.setValue("application/zip", forHTTPHeaderField: "Content-Type")
+        r.setValue(name, forHTTPHeaderField: "X-Capture-Name")
+        do {
+            let (_, reply) = try await URLSession.shared.upload(for: r, fromFile: file)
+            message = (reply as? HTTPURLResponse)?.statusCode == 200 ? nil : "The server didn't take \(file.lastPathComponent)."
+        } catch { message = error.localizedDescription }
+        await refresh()
+    }
+
     func showInFinder(_ scan: Scan) {
         guard let repo = Self.repo else { return }
         NSWorkspace.shared.activateFileViewerSelecting([repo.appendingPathComponent("out/\(scan.name)")])
