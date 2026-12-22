@@ -192,6 +192,19 @@ final class RobotModel {
         for j in gait.curl ?? [] { bend(j, 0.25) }
     }
 
+    /// One moment of the walk: `phase` advances by pi per step, `amount` fades it in from standing (0) to walking (1).
+    func stride(phase: Float, amount: Float) {
+        for (side, offset) in [("left", Float(0)), ("right", Float.pi)] {
+            let s = sin(phase + offset) * amount
+            let lift = max(0, sin(phase + offset + .pi / 2)) * amount
+            // swing sign follows each joint's own limits, so any URDF's axis direction works
+            if let hip = role(gait.hip_pitch, side) { swing(hip, 0.32 * s) }
+            if let knee = role(gait.knee, side) { bend(knee, 0.07 + 0.32 * lift) }
+            if let ankle = role(gait.ankle_pitch, side) { swing(ankle, 0.18 * s) }
+            if let sh = role(gait.shoulder_pitch, side) { swing(sh, -0.28 * s) }
+        }
+    }
+
     /// Plays a walking cycle for `duration` seconds (legs alternate, arms swing opposite).
     func walk(duration: TimeInterval) {
         guard !walking, duration > 0.1 else { return }
@@ -199,16 +212,7 @@ final class RobotModel {
         let steps = max(1, Float(duration / 0.55))  // ~0.55 s per step
         let action = SCNAction.customAction(duration: duration) { [weak self] _, t in
             guard let self else { return }
-            let phase = Float(t / CGFloat(duration)) * steps * .pi
-            for (side, offset) in [("left", Float(0)), ("right", Float.pi)] {
-                let s = sin(phase + offset)
-                let lift = max(0, sin(phase + offset + .pi / 2))
-                // swing sign follows each joint's own limits, so any URDF's axis direction works
-                if let hip = self.role(self.gait.hip_pitch, side) { self.swing(hip, 0.32 * s) }
-                if let knee = self.role(self.gait.knee, side) { self.bend(knee, 0.07 + 0.32 * lift) }
-                if let ankle = self.role(self.gait.ankle_pitch, side) { self.swing(ankle, 0.18 * s) }
-                if let sh = self.role(self.gait.shoulder_pitch, side) { self.swing(sh, -0.28 * s) }
-            }
+            self.stride(phase: Float(t / CGFloat(duration)) * steps * .pi, amount: 1)
         }
         node.runAction(.sequence([action, .run { [weak self] _ in
             DispatchQueue.main.async {

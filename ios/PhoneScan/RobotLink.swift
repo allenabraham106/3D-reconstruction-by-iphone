@@ -81,8 +81,9 @@ final class RobotLink: ObservableObject {
     @Published private(set) var scanPath: [SIMD3<Float>] = []
     /// Where each camera on that route looked (unit vectors); empty from an older robot link.
     @Published private(set) var scanLooks: [SIMD3<Float>] = []
-    /// The downloaded photo view and the id it belongs to.
-    @Published private(set) var photo: (id: String, file: URL)?
+    /// The downloaded photo view and the id it belongs to, with the scan's surfaces for hiding the robot
+    /// behind furniture (nil from an older robot link).
+    @Published private(set) var photo: (id: String, file: URL, occluder: Occluder?)?
     @Published private(set) var loadingMap = false
     /// The connected robot's model (.robot bytes) and its id; nil means "draw the built-in Pioneer".
     @Published private(set) var robotModel: (id: String, data: Data)?
@@ -175,7 +176,13 @@ final class RobotLink: ObservableObject {
                 return "The photo view couldn't be saved. Is the phone out of storage?"
             }
         }
-        photo = (info.id, file)
+        var occluder: Occluder?
+        if let (data, resp) = try? await URLSession.shared.data(from: url.appendingPathComponent("map/occluder")),
+           (resp as? HTTPURLResponse)?.statusCode == 200 {
+            occluder = await Task.detached(priority: .userInitiated) { Occluder(data) }.value
+        }
+        guard !Task.isCancelled else { return nil }
+        photo = (info.id, file, occluder)
         return nil
     }
 

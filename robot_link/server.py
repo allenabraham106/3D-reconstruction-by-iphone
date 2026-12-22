@@ -19,6 +19,7 @@ The app connects to http://<robot>:8770 and can:
     GET  /map/path.json          the scan route: keyframe camera positions in order, and where each one looked
     GET  /map/splat              the photoreal view (.splat, map frame), if robot_link.splat added one; /status
                                  lists it as "splat": {id, bytes}, null when there is none
+    GET  /map/occluder           the scan's surfaces, simplified: hides the robot behind furniture in the photo view
     GET  /camera/stream          live view from the robot's camera (MJPEG, ~10 fps, <= 960 px wide)
     GET  /camera/snapshot.jpg    one frame from the robot's camera
     GET  /robot/model            this robot's 3D model for the app (from --robot-urdf / --robot-model);
@@ -534,6 +535,33 @@ class RobotLink:
         cache.write_bytes(data)
         return data
 
+    def occluder(self, cell: float = 0.04, floor: float = 0.06) -> bytes:
+        """The scan's mesh on a coarse grid: uint32 vertex and triangle counts, float32 x y z per vertex,
+        uint32 a b c per triangle. The floor is left out so its bumps never hide the robot's feet."""
+        if not self.active:
+            raise FileNotFoundError("no map")
+        robot = self.maps_root / self.active / "robot"
+        src, cache = robot / "mesh_metric.ply", robot / "occluder_app.bin"
+        if not src.exists():
+            raise FileNotFoundError("map has no mesh")
+        if cache.exists() and cache.stat().st_mtime_ns >= src.stat().st_mtime_ns:
+            return cache.read_bytes()
+        from recon.tsdf import read_mesh_ply
+        V, F, _ = read_mesh_ply(src)
+        key = np.floor((V - V.min(0)) / cell).astype(np.int64)
+        dims = key.max(0) + 1
+        _, inv, n = np.unique(key @ [1, dims[0], dims[0] * dims[1]], return_inverse=True, return_counts=True)
+        inv = inv.reshape(-1)
+        P = np.stack([np.bincount(inv, V[:, k]) / n for k in range(3)], 1)     # one vertex per cell: the mean
+        T = inv[F]
+        T = T[(T[:, 0] != T[:, 1]) & (T[:, 1] != T[:, 2]) & (T[:, 0] != T[:, 2]) & (P[T, 2].max(1) > floor)]
+        T = T[np.unique(np.sort(T, 1), axis=0, return_index=True)[1]]
+        used, T = np.unique(T, return_inverse=True)
+        P, T = P[used].astype("<f4"), T.reshape(-1, 3).astype("<u4")
+        data = np.array([len(P), len(T)], "<u4").tobytes() + P.tobytes() + T.tobytes()
+        cache.write_bytes(data)
+        return data
+
     def scan_path(self) -> dict:
         """Keyframe camera centres in capture order (map frame), for drawing the scan route."""
         if not self.active:
@@ -658,6 +686,8 @@ def make_handler(link: RobotLink):
                     return self._send(200, link.cloud_ply(), "application/octet-stream")
                 if u.path == "/map/splat":
                     return self._send_file(link.splat_path(), "application/octet-stream")
+                if u.path == "/map/occluder":
+                    return self._send(200, link.occluder(), "application/octet-stream")
                 if u.path == "/map/path.json":
                     return self._json(200, link.scan_path())
                 if u.path == "/map/topdown.png":

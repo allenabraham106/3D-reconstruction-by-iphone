@@ -367,6 +367,34 @@ class RobotLinkTests(unittest.TestCase):
             look = np.array(link.scan_path()["looks"][0])
             self.assertAlmostEqual(float(np.linalg.norm(look)), 1, places=3)
             self.assertGreater(((X - C0) @ look).min(), 0.9)                         # looks at the points
+            # the scan's surfaces for hiding the robot: a 1 m wall stays, the floor doesn't
+            from recon.tsdf import write_mesh_ply
+            u, v = np.meshgrid(np.linspace(0, 1, 51), np.linspace(0, 1, 51))
+            grid = np.stack([u.ravel(), v.ravel()], 1)
+            k = np.arange(51 * 51).reshape(51, 51)
+            quad = np.concatenate([np.stack([k[:-1, :-1], k[:-1, 1:], k[1:, 1:]], -1).reshape(-1, 3),
+                                   np.stack([k[:-1, :-1], k[1:, 1:], k[1:, :-1]], -1).reshape(-1, 3)])
+            wall, floor = np.c_[np.full(len(grid), 2.0), grid], np.c_[grid, np.zeros(len(grid))]
+            mesh = self.out / "robot" / "mesh_metric.ply"
+            old = mesh.read_bytes() if mesh.exists() else None
+            write_mesh_ply(mesh, np.r_[wall, floor], np.r_[quad, quad + len(grid)], np.zeros((2 * len(grid), 3), np.uint8))
+            try:
+                b = link.occluder()
+                nv, nt = np.frombuffer(b, "<u4", 2)
+                self.assertEqual(len(b), 8 + 12 * nv + 12 * nt)
+                V = np.frombuffer(b, "<f4", 3 * nv, 8).reshape(-1, 3)
+                T = np.frombuffer(b, "<u4", 3 * nt, 8 + 12 * nv).reshape(-1, 3)
+                self.assertLess(T.max(), nv)
+                self.assertLess(np.abs(V[:, 0] - 2).max(), 1e-5)
+                area = np.linalg.norm(np.cross(V[T[:, 1]] - V[T[:, 0]], V[T[:, 2]] - V[T[:, 0]]), axis=1).sum() / 2
+                self.assertGreater(area, 0.85)
+                self.assertLess(nt, len(quad) / 2)
+            finally:
+                mesh.unlink()
+                (self.out / "robot" / "occluder_app.bin").unlink(missing_ok=True)
+                if old is not None:
+                    mesh.write_bytes(old)
+
             httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(link))
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
             try:

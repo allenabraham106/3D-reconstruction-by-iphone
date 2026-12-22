@@ -3,11 +3,31 @@ import MetalSplatter
 import SwiftUI
 import simd
 
+/// Where the photo view is seen from.
+enum PhotoAngle: CaseIterable {
+    case behind, above, eyes
+
+    var next: PhotoAngle { self == .behind ? .above : self == .above ? .eyes : .behind }
+    var symbol: String { self == .behind ? "figure.stand" : self == .above ? "square.3.layers.3d.top.filled" : "eye" }
+    var label: String {
+        switch self {
+        case .behind: return "Seen from behind. Switch to from above"
+        case .above: return "Seen from above. Switch to Pioneer's eyes"
+        case .eyes: return "Through Pioneer's eyes. Switch to from behind"
+        }
+    }
+}
+
 /// The photoreal view of the map: you stand inside the room, drawn from a Gaussian splat
 /// (`robot_link/splat.py`). Drag to look, tap the floor to walk there, pinch to step forward or
-/// back. With "Follow me" on, the view moves and turns with this phone.
+/// back. The humanoid stands where it is on the map; with "Follow me" on it walks where you walk and
+/// the camera trails behind it, looks down from above with the ceiling off, or looks through its eyes.
 struct PhotoView: UIViewRepresentable {
     let file: URL
+    var occluder: Occluder?
+    var angle: PhotoAngle
+    /// The connected robot's own model; nil draws the built-in Pioneer.
+    var robotModel: (id: String, data: Data)?
     var route: [SIMD3<Float>]
     /// Where each route camera looked (unit vectors), for the start view and the tour.
     var looks: [SIMD3<Float>]
@@ -26,6 +46,7 @@ struct PhotoView: UIViewRepresentable {
         let view = MTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
         view.colorPixelFormat = .bgra8Unorm      // not _srgb: see `SplatFile.colorTable`
         view.depthStencilPixelFormat = .invalid
+        view.framebufferOnly = false             // the robot is drawn through an sRGB view of it
         (view.layer as? CAMetalLayer)?.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         view.contentScaleFactor = min(2, UIScreen.main.scale)
         view.preferredFramesPerSecond = 60
@@ -34,9 +55,10 @@ struct PhotoView: UIViewRepresentable {
         view.accessibilityLabel = "Photo view of the room"
         let c = context.coordinator
         c.lastCommand = command                  // only commands given from now on
+        c.attach(to: view)
         update(c)
         c.placeAtStart()
-        c.attach(to: view)
+        c.stage?.setOccluder(occluder)
         c.load(file, onLoad: onLoad)
         return view
     }
@@ -44,7 +66,10 @@ struct PhotoView: UIViewRepresentable {
     func updateUIView(_ view: MTKView, context: Context) {
         let c = context.coordinator
         update(c)
-        if c.file != file { c.load(file, onLoad: onLoad) }
+        if c.file != file {
+            c.stage?.setOccluder(occluder)
+            c.load(file, onLoad: onLoad)
+        }
         if let command, command != c.lastCommand {
             c.lastCommand = command
             c.run(command.kind)
@@ -58,6 +83,9 @@ struct PhotoView: UIViewRepresentable {
         c.robot = robot
         c.you = you
         c.following = following
+        c.setAngle(angle)
+        c.occluder = occluder
+        c.stage?.setRobot(robotModel)
     }
 
     static func dismantleUIView(_ view: MTKView, coordinator: Coordinator) {
@@ -87,6 +115,12 @@ struct PhotoView: UIViewRepresentable {
             self.p = p; self.yaw = yaw; self.pitch = pitch
         }
 
+        /// Standing at `p`, looking at the point `at`.
+        init(p: SIMD3<Float>, at: SIMD3<Float>) {
+            let d = at - p
+            self.init(p: p, yaw: atan2(d.y, d.x), pitch: atan2(d.z, max(0.01, simd_length(SIMD2(d.x, d.y)))))
+        }
+
         init(p: SIMD3<Float>, look: SIMD3<Float>) {
             let l = simd_normalize(look)
             self.init(p: p, yaw: atan2(l.y, l.x), pitch: min(0.1, max(-0.5, asin(min(1, max(-1, l.z))))))
@@ -106,6 +140,8 @@ struct PhotoView: UIViewRepresentable {
         var robot: RobotLink.Pose?
         var you: PhoneFollow.MapPose?
         var following = false
+        var occluder: Occluder?
+        private(set) var stage: PhotoStage?
         var lastCommand: MapCommand?
         private(set) var file: URL?
         private(set) var loading: Task<Void, Never>?
@@ -116,6 +152,19 @@ struct PhotoView: UIViewRepresentable {
         private var renderer: SplatRenderer?
         private var eye = Eye()
         private var goal: Eye?                          // walking there
+        /// The humanoid: where it stands, how far through its stride, 0 standing to 1 walking.
+        private var body: (p: SIMD2<Float>, yaw: Float)?
+        private var phase: Float = 0
+        private var stride: Float = 0
+        /// Where the humanoid has been, for the camera to trail along; the first point is the seed.
+        private var trail: [SIMD2<Float>] = []
+        private static let chase: Float = 2.2, chaseHeight: Float = 1.5
+        private var angle: PhotoAngle = .behind
+        /// The view from above circles this spot: the humanoid, or the middle of the scan.
+        private var pivot: SIMD2<Float>?
+        private var turn: Float = 0, tilt: Float = 0.95, distance: Float = 4.4
+        private var top: ChunkID?                        // ceiling and upper walls
+        private var topOpen = false
         private var tour: [(at: Float, eye: Eye)] = []   // seconds from its start
         private var tourTime: Float = 0
         private var drawn: Eye?
@@ -125,6 +174,7 @@ struct PhotoView: UIViewRepresentable {
         func attach(to view: MTKView) {
             self.view = view
             queue = view.device?.makeCommandQueue()
+            stage = view.device.map { PhotoStage(device: $0, fovY: Self.fovY) }
             view.delegate = self
             let look = UIPanGestureRecognizer(target: self, action: #selector(onLook(_:)))
             look.maximumNumberOfTouches = 1
@@ -141,16 +191,20 @@ struct PhotoView: UIViewRepresentable {
             guard let device = view?.device else { DispatchQueue.main.async { onLoad(false) }; return }
             loading = Task { [weak self] in
                 do {
-                    let ready = try await Task.detached(priority: .userInitiated) {
+                    let (ready, top) = try await Task.detached(priority: .userInitiated) {
                         let r = try SplatRenderer(device: device, colorFormat: .bgra8Unorm, depthFormat: .invalid,
                                                   sampleCount: 1, maxViewCount: 1, maxSimultaneousRenders: 3,
                                                   clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1))
                         // already stored in a good drawing order, so no need to sort it here
-                        await r.addChunk(try SplatFile.chunk(file, device: device), sortByLocality: false)
-                        return r
+                        let parts = try SplatFile.chunks(file, device: device)
+                        if parts.room.splatCount > 0 { await r.addChunk(parts.room, sortByLocality: false) }
+                        let top = parts.top.splatCount > 0 ? await r.addChunk(parts.top, sortByLocality: false) : nil
+                        return (r, top)
                     }.value
                     guard !Task.isCancelled else { return }
                     self?.renderer = ready
+                    self?.top = top
+                    self?.topOpen = false
                     self?.drawn = nil
                     onLoad(true)
                 } catch {
@@ -163,8 +217,11 @@ struct PhotoView: UIViewRepresentable {
 
         /// Where you are if the phone was found, else where the scan started.
         func placeAtStart() {
-            if let you { eye = Eye(p: SIMD3(you.x, you.y, you.z), yaw: you.yaw, pitch: you.pitch) }
-            else if let start { eye = start }
+            if let b = bodyGoal {
+                body = b
+                if let c = chaseEye(b) { eye = c; return }
+            }
+            if let start { eye = start }
         }
 
         private var start: Eye? {
@@ -172,19 +229,118 @@ struct PhotoView: UIViewRepresentable {
             return looks.first.map { Eye(p: p, look: $0) } ?? Eye(p: p)
         }
 
+        func setAngle(_ a: PhotoAngle) {
+            guard a != angle else { return }
+            angle = a
+            goal = nil
+            switch a {
+            case .above:
+                turn = eye.yaw
+                pivot = nil
+            case .behind:
+                goal = body.flatMap(chaseEye) ?? start
+            case .eyes:
+                goal = body.map { Eye(p: SIMD3($0.p.x, $0.p.y, Self.chaseHeight), yaw: $0.yaw) } ?? start
+            }
+        }
+
+        /// Looking down at the humanoid (or the room) from outside, ceiling off.
+        private func aerialCamera(_ dt: Float) {
+            let middle: SIMD2<Float> = route.isEmpty ? .zero : route.reduce(SIMD2<Float>.zero) { $0 + SIMD2($1.x, $1.y) } / Float(route.count)
+            let want = body?.p ?? middle
+            let now = pivot.map { $0 + (want - $0) * (1 - exp(-dt / 0.3)) } ?? want
+            pivot = now
+            let c = cos(tilt), dir = SIMD3(cos(turn) * c, sin(turn) * c, -sin(tilt))
+            let view = Eye(p: SIMD3(now.x, now.y, 0.6) - dir * distance, yaw: turn, pitch: -tilt)
+            let next = eye.moved(toward: view, by: 1 - exp(-dt / 0.15))
+            eye = simd_distance(next.p, view.p) < 0.002 ? view : next   // settle, so drawing can pause
+        }
+
+        /// Takes the top off once the camera rises above it, and puts it back on the way down.
+        private func updateTop() {
+            let open = eye.p.z > SplatFile.cut + 0.4
+            guard open != topOpen, let renderer else { return }
+            topOpen = open
+            stage?.openTop(open)
+            if let top { Task { await renderer.setChunkEnabled(top, enabled: !open) } }
+            lastChange = CACurrentMediaTime()
+        }
+
         func run(_ kind: MapCommand.Kind) {
             tour = []
             goal = nil
             switch kind {
-            case .recenter: goal = start
+            case .recenter:
+                if angle == .above { (turn, tilt, distance) = (eye.yaw, 0.95, 4.4) } else { goal = start }
             case .locateRobot:
-                if let you { goal = Eye(p: SIMD3(you.x, you.y, you.z), yaw: you.yaw, pitch: you.pitch) }
-                else if let r = robot, r.ok {
-                    goal = Eye(p: SIMD3(Float(r.x), Float(r.y), eye.p.z), yaw: Float(r.yaw_deg) * .pi / 180)
-                }
+                if let b = bodyGoal { trail = []; goal = chaseEye(b) }
             case .flyThrough: startTour()
             case .topDown: break
             }
+        }
+
+        // MARK: The humanoid
+
+        /// Where it should stand: on the tour, with this phone, or where it last found itself.
+        private var bodyGoal: (p: SIMD2<Float>, yaw: Float)? {
+            if !tour.isEmpty { return tourBody }
+            if let you {                                // the phone is held ~0.3 m in front of the person
+                let p = SIMD2(you.x, you.y) - 0.3 * SIMD2(cos(you.yaw), sin(you.yaw))
+                guard let ok = clearSpot(near: p, reach: 1) else { return body }
+                return (ok, you.yaw)
+            }
+            if let r = robot, r.ok { return (SIMD2(Float(r.x), Float(r.y)), Float(r.yaw_deg) * .pi / 180) }
+            return nil
+        }
+
+        private func moveBody(_ dt: Float) {
+            guard let g = bodyGoal else { body = nil; return }
+            guard let b = body, simd_distance(b.p, g.p) < 1.5 else {   // first sight, or a jump to a new fix
+                body = g
+                trail = []
+                stride = 0
+                return
+            }
+            let f = 1 - exp(-dt / 0.18)
+            var step = (g.p - b.p) * f
+            if simd_length(step) < 0.0004 { step = .zero }
+            let moved = simd_length(step), speed = dt > 0 ? moved / dt : 0
+            body = (b.p + step, b.yaw + remainder(g.yaw - b.yaw, 2 * .pi) * f)
+            phase += moved / 0.55 * .pi                  // 0.55 m per step
+            stride += ((speed > 0.12 ? 1 : 0) - stride) * (1 - exp(-dt / 0.2))
+            if stride < 0.01 { stride = 0 }
+            if let now = body?.p, let last = trail.last, simd_distance(now, last) > 0.05 {
+                trail.append(now)
+                if trail.count > 600 { trail.remove(at: 1) }
+            }
+        }
+
+        /// The view from behind the humanoid, looking at its chest. The camera stays on ground the scan or
+        /// the humanoid has walked, which is where the splat looks right, and on this side of any wall.
+        private func chaseEye(_ b: (p: SIMD2<Float>, yaw: Float)) -> Eye? {
+            if trail.isEmpty {
+                let ideal = b.p - Self.chase * SIMD2(cos(b.yaw), sin(b.yaw))
+                func cost(_ q: SIMD2<Float>) -> Float {
+                    simd_distance(q, ideal) + 2 * abs(simd_distance(q, b.p) - Self.chase) + (occluder?.blocks(q, b.p) == true ? 10 : 0)
+                }
+                let seen = route.map { SIMD2($0.x, $0.y) }
+                trail = [seen.min { cost($0) < cost($1) } ?? ideal]
+            }
+            var i = trail.lastIndex { simd_distance($0, b.p) >= Self.chase } ?? 0
+            while i + 1 < trail.count, simd_distance(trail[i + 1], b.p) > 0.9, occluder?.blocks(trail[i], b.p) == true { i += 1 }
+            let q = trail[i]
+            guard simd_distance(q, b.p) > 0.2 else { return nil }
+            return Eye(p: SIMD3(q.x, q.y, Self.chaseHeight), at: SIMD3(b.p.x, b.p.y, 0.95))
+        }
+
+        /// Glides toward the chase view, always turned to the humanoid.
+        private func chaseCamera(_ dt: Float) {
+            guard let b = body, let c = chaseEye(b) else { return }
+            let p = eye.p + (c.p - eye.p) * (1 - exp(-dt / 0.45))
+            let toward = SIMD2(b.p.x - p.x, b.p.y - p.y)
+            guard simd_length(toward) > 0.3 else { eye.p = p; return }
+            let look = Eye(p: p, at: SIMD3(b.p.x, b.p.y, 0.95))
+            eye = Eye(p: p, yaw: eye.yaw, pitch: eye.pitch).moved(toward: look, by: 1 - exp(-dt / 0.25))
         }
 
         /// The scan route again, with the shake smoothed out, at an easy walking and turning speed.
@@ -204,7 +360,7 @@ struct PhotoView: UIViewRepresentable {
                 }
             }
             let p = smooth(route, 4), l = smooth(looks, 5).map { simd_normalize($0 + SIMD3(1e-5, 0, 0)) }
-            var t: Float = 1.2                            // first glide to the start
+            var t: Float = 0
             for i in 0..<n {
                 if i > 0 {
                     let turn = acos(min(1, max(-1, simd_dot(l[i], l[i - 1]))))
@@ -212,26 +368,47 @@ struct PhotoView: UIViewRepresentable {
                 }
                 tour.append((t, Eye(p: p[i], look: l[i])))
             }
-            tour.insert((0, eye), at: 0)
-            tourTime = 0
+            tourTime = tour[0].at                        // starts on the route
+            trail = []
+            if let b = tourBody { body = b }
         }
 
-        /// One step of whatever is moving the camera.
+        /// The scan camera at this moment of the tour, nil when it's over.
+        private var tourEye: Eye? {
+            guard let i = tour.firstIndex(where: { $0.at > tourTime }), i > 0 else { return nil }
+            let a = tour[i - 1], b = tour[i]
+            return a.eye.moved(toward: b.eye, by: (tourTime - a.at) / max(b.at - a.at, 1e-4))
+        }
+
+        /// The humanoid on the tour walks where the scan was walked, facing the way it goes.
+        private var tourBody: (p: SIMD2<Float>, yaw: Float)? {
+            guard let e = tourEye else { return body }
+            let p = SIMD2(e.p.x, e.p.y)
+            let ahead = tour.first { $0.at > tourTime && simd_distance(SIMD2($0.eye.p.x, $0.eye.p.y), p) > 0.25 }?.eye.p
+            guard let ahead else { return (p, body?.yaw ?? e.yaw) }
+            return (p, atan2(ahead.y - p.y, ahead.x - p.x))
+        }
+
+        /// One step of whatever is moving the humanoid and the camera.
         private func advance(_ dt: Float) {
-            if following, let you {
-                tour = []
-                goal = nil
-                let target = Eye(p: SIMD3(you.x, you.y, you.z), yaw: you.yaw, pitch: you.pitch)
-                eye = eye.moved(toward: target, by: 1 - exp(-dt / 0.12))
-            } else if !tour.isEmpty {
+            if following { tour = []; goal = nil }
+            if !tour.isEmpty {
                 tourTime += dt
-                guard let i = tour.firstIndex(where: { $0.at > tourTime }), i > 0 else {
-                    if let last = tour.last { eye = last.eye }
-                    tour = []
-                    return
+                if tourEye == nil { tour = [] }
+            }
+            let touring = !tour.isEmpty
+            // after a tour the humanoid stays where it ended until there is a real position to show
+            if touring || you != nil || robot?.ok == true { moveBody(dt) } else { stride = 0 }
+            if angle == .above {
+                aerialCamera(dt)
+            } else if following || touring {
+                if angle == .behind { chaseCamera(dt) }
+                else if following, let you {
+                    let target = Eye(p: SIMD3(you.x, you.y, you.z), yaw: you.yaw, pitch: you.pitch)
+                    eye = eye.moved(toward: target, by: 1 - exp(-dt / 0.12))
+                } else if let e = tourEye {
+                    eye = eye.moved(toward: e, by: 1 - exp(-dt / 0.2))
                 }
-                let a = tour[i - 1], b = tour[i]
-                eye = a.eye.moved(toward: b.eye, by: (tourTime - a.at) / max(b.at - a.at, 1e-4))
             } else if let g = goal {
                 eye = eye.moved(toward: g, by: 1 - exp(-dt / 0.35))
                 if simd_distance(eye.p, g.p) < 0.01, abs(remainder(eye.yaw - g.yaw, 2 * .pi)) < 0.005 { goal = nil }
@@ -239,17 +416,28 @@ struct PhotoView: UIViewRepresentable {
         }
 
         @objc private func onLook(_ g: UIPanGestureRecognizer) {
-            guard !following, let view else { return }
-            tour = []
-            goal = nil
+            guard let view else { return }
             let d = g.translation(in: view)
             g.setTranslation(.zero, in: view)
+            if angle == .above {
+                turn += Float(d.x) * 0.008
+                tilt = min(1.5, max(0.5, tilt + Float(d.y) * 0.006))
+                return
+            }
+            guard !following else { return }
+            tour = []
+            goal = nil
             let k = Self.fovY / Float(max(view.bounds.height, 1))   // the room sticks to the finger
             eye.yaw += Float(d.x) * k
             eye.pitch = min(1.2, max(-1.2, eye.pitch + Float(d.y) * k))
         }
 
         @objc private func onPinch(_ g: UIPinchGestureRecognizer) {
+            if angle == .above {
+                distance = min(9, max(2.5, distance / Float(max(g.scale, 0.1))))
+                g.scale = 1
+                return
+            }
             guard !following else { return }
             tour = []
             goal = nil
@@ -263,7 +451,7 @@ struct PhotoView: UIViewRepresentable {
 
         /// Walk to the spot on the floor that was tapped.
         @objc private func onTap(_ g: UITapGestureRecognizer) {
-            guard !following, let view, view.bounds.height > 0 else { return }
+            guard !following, angle != .above, let view, view.bounds.height > 0 else { return }
             let at = g.location(in: view), t = tan(Self.fovY / 2), h = Float(view.bounds.height)
             let x = (2 * Float(at.x) - Float(view.bounds.width)) / h * t, y = (1 - 2 * Float(at.y) / h) * t
             let ray = simd_normalize(eye.forward + eye.right * x + eye.up * y)
@@ -287,12 +475,13 @@ struct PhotoView: UIViewRepresentable {
             let now = CACurrentMediaTime()
             advance(Float(min(now - lastDraw, 0.1)))
             lastDraw = now
+            updateTop()
             // Still camera, nothing to do: saves battery. The extra second lets the depth sort catch up.
-            if drawn != eye { lastChange = now } else if now - lastChange > 1 { return }
+            if drawn != eye || stride > 0 { lastChange = now } else if now - lastChange > 1 { return }
             let size = view.drawableSize
             guard let renderer, renderer.isReadyToRender, size.width > 0, size.height > 0,
                   let drawable = view.currentDrawable, let buffer = queue?.makeCommandBuffer() else { return }
-            let near: Float = 0.1, far: Float = 60
+            let near = Float(PhotoStage.near), far = Float(PhotoStage.far)
             let ys = 1 / tan(Self.fovY / 2), xs = ys * Float(size.height / size.width), zs = far / (near - far)
             let projection = simd_float4x4(columns: (SIMD4(xs, 0, 0, 0), SIMD4(0, ys, 0, 0),
                                                      SIMD4(0, 0, zs, -1), SIMD4(0, 0, zs * near, 0)))
@@ -304,6 +493,11 @@ struct PhotoView: UIViewRepresentable {
                                               depthTexture: nil, rasterizationRateMap: nil, renderTargetArrayLength: 0,
                                               accessTimeout: 0, sortTimeout: 0, to: buffer)) ?? false
             if shown {
+                // not when the camera is inside it (its own eyes, or walking through)
+                if let stage, let b = body, eye.p.z > 2 || simd_distance(b.p, SIMD2(eye.p.x, eye.p.y)) > 0.55 {
+                    stage.pose(at: b.p, yaw: b.yaw, phase: phase, amount: stride)
+                    stage.draw(eye: eye, into: drawable.texture, buffer: buffer)
+                }
                 buffer.present(drawable)
                 drawn = eye
             }
@@ -315,6 +509,8 @@ struct PhotoView: UIViewRepresentable {
 /// Reads the 32-byte-per-splat file that robot_link/splat.py writes.
 enum SplatFile {
     static let bytesPerSplat = 32
+    /// From above, everything reaching higher than this comes off, like the 3D map's low walls (metres).
+    static let cut: Float = 1.45
 
     enum Problem: Error { case empty }
 
@@ -327,11 +523,18 @@ enum SplatFile {
         return (s - 0.5) / 0.28209479177387814
     }
 
-    static func chunk(_ file: URL, device: MTLDevice) throws -> SplatChunk {
+    /// The room, and separately its ceiling and upper walls.
+    static func chunks(_ file: URL, device: MTLDevice) throws -> (room: SplatChunk, top: SplatChunk) {
         let data = try Data(contentsOf: file, options: .mappedIfSafe)
         let n = data.count / bytesPerSplat
         guard n > 0 else { throw Problem.empty }
-        let splats = try MetalBuffer<EncodedSplatPoint>(device: device, capacity: n)
+        func isTop(_ raw: UnsafeRawBufferPointer, _ o: Int) -> Bool {
+            func float(_ k: Int) -> Float { raw.loadUnaligned(fromByteOffset: o + 4 * k, as: Float.self) }
+            return float(2) + max(float(3), float(4), float(5)) > cut
+        }
+        let high = data.withUnsafeBytes { raw in (0..<n).reduce(0) { $0 + (isTop(raw, $1 * bytesPerSplat) ? 1 : 0) } }
+        let room = try MetalBuffer<EncodedSplatPoint>(device: device, capacity: n - high)
+        let top = try MetalBuffer<EncodedSplatPoint>(device: device, capacity: high)
         let table = colorTable
         data.withUnsafeBytes { raw in
             for i in 0..<n {
@@ -339,7 +542,7 @@ enum SplatFile {
                 func float(_ k: Int) -> Float { raw.loadUnaligned(fromByteOffset: o + 4 * k, as: Float.self) }
                 func byte(_ k: Int) -> Int { Int(raw[o + 24 + k]) }
                 func turn(_ k: Int) -> Float { Float(byte(4 + k)) - 128 }
-                splats.append(EncodedSplatPoint(
+                (isTop(raw, o) ? top : room).append(EncodedSplatPoint(
                     position: SIMD3(float(0), float(1), float(2)),
                     colorSH0: SIMD3(table[byte(0)], table[byte(1)], table[byte(2)]),
                     opacity: Float(byte(3)) / 255,
@@ -347,6 +550,6 @@ enum SplatFile {
                     rotation: simd_quatf(ix: turn(1), iy: turn(2), iz: turn(3), r: turn(0)).normalized))
             }
         }
-        return SplatChunk(splats: splats)
+        return (SplatChunk(splats: room), SplatChunk(splats: top))
     }
 }

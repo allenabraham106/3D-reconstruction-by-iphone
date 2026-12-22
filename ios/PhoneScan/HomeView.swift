@@ -220,6 +220,7 @@ struct MapScreen: View {
     enum ViewMode: Hashable { case threeD, top, photo }
     @State private var mode: ViewMode = .threeD
     @State private var photoReady = false
+    @State private var angle: PhotoAngle = .behind
     @State private var photoProblem: String?
     @State private var bigInset = false
     @State private var command: MapCommand?
@@ -288,17 +289,17 @@ struct MapScreen: View {
     /// The photo view to fetch, while its tab is open.
     private var photoWanted: String? { mode == .photo ? robot.status?.splat?.id : nil }
 
-    private var photoFile: URL? {
+    private var photo: (id: String, file: URL, occluder: Occluder?)? {
         guard let p = robot.photo, p.id == robot.status?.splat?.id else { return nil }
-        return p.file
+        return p
     }
 
     /// Standing inside the scan, photoreal.
     private var photoView: some View {
         ZStack {
             Color.black
-            if let file = photoFile {
-                PhotoView(file: file, route: robot.scanPath, looks: robot.scanLooks, you: follow.pose,
+            if let photo {
+                PhotoView(file: photo.file, occluder: photo.occluder, angle: angle, robotModel: robot.robotModel, route: robot.scanPath, looks: robot.scanLooks, you: follow.pose,
                           following: follow.isFollowing, robot: robot.status?.last["robot"],
                           free: robot.freeSpace, command: command) { ok in
                     photoReady = ok
@@ -312,12 +313,12 @@ struct MapScreen: View {
             } else if !photoReady {
                 VStack(spacing: 10) {
                     ProgressView().tint(.white)
-                    Text(photoFile == nil
+                    Text(photo == nil
                          ? "Getting the photo view (\((robot.status?.splat?.bytes ?? 0) / 1_000_000) MB)…" : "Opening the room…")
                         .font(.footnote).foregroundStyle(.white.opacity(0.8))
                 }
-            } else if !follow.isFollowing {
-                Text("Drag to look · tap the floor to walk")
+            } else if angle == .above || !follow.isFollowing {
+                Text(angle == .above ? "Drag to turn · pinch to zoom" : "Drag to look · tap the floor to walk")
                     .font(.caption.weight(.medium)).foregroundStyle(.white)
                     .padding(.horizontal, 12).padding(.vertical, 6)
                     .background(.black.opacity(0.45), in: Capsule())
@@ -386,6 +387,9 @@ struct MapScreen: View {
             }
             RoundButton(symbol: "airplane", label: "Fly through the scan") { command = MapCommand(kind: .flyThrough) }
                 .disabled(robot.scanPath.count < 3)
+            if mode == .photo {
+                RoundButton(symbol: angle.symbol, label: angle.label) { angle = angle.next }
+            }
             RoundButton(symbol: "video", label: "Pioneer's live camera") { showLive = true }
                 .disabled(robot.status?.live?.available != true)
                 .opacity(robot.status?.live?.available == true ? 1 : 0.4)

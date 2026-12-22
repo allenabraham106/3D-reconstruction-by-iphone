@@ -1,0 +1,73 @@
+name: Photo view in the simulator
+
+# Opens the app's photo view on a made-up room in the iOS simulator and keeps screenshots. Run by hand, or on a
+# photo-pioneer* branch: a look at the drawing, not a pass/fail test.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["photo-pioneer*"]
+
+jobs:
+  look:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install numpy pillow opencv-python-headless scipy
+      - name: Serve the room
+        run: |
+          nohup python tests/photo_view_room.py 8770 > server.log 2>&1 &
+      - name: Go straight to the photo view (this checkout only)
+        run: |
+          python3 - <<'PY'
+          p = "ios/PhoneScan/HomeView.swift"
+          s = open(p).read()
+          def put(a, b):
+              global s
+              assert s.count(a) == 1, a
+              s = s.replace(a, b)
+          put("@State private var showMap = false", "@State private var showMap = true")
+          put("@State private var mode: ViewMode = .threeD", "@State private var mode: ViewMode = .photo")
+          put("        .task(id: photoWanted) {", """        .task(id: photoReady) {
+                      guard photoReady else { return }
+                      try? await Task.sleep(for: .seconds(8)); print("SHOT standing")
+                      command = MapCommand(kind: .locateRobot)
+                      try? await Task.sleep(for: .seconds(8)); print("SHOT behind")
+                      angle = .above
+                      try? await Task.sleep(for: .seconds(8)); print("SHOT above")
+                      command = MapCommand(kind: .flyThrough)
+                      try? await Task.sleep(for: .seconds(4)); print("SHOT above-walking")
+                      angle = .behind
+                      try? await Task.sleep(for: .seconds(4)); print("SHOT behind-walking")
+                      angle = .eyes
+                      try? await Task.sleep(for: .seconds(3)); print("SHOT eyes")
+                      try? await Task.sleep(for: .seconds(3)); print("SHOT end")
+                  }
+                  .task(id: photoWanted) {""")
+          open(p, "w").write(s)
+          PY
+      - name: Build
+        run: |
+          xcodebuild -project ios/PhoneScan.xcodeproj -scheme PhoneScan -configuration Release \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath build ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO build | grep -E "error:|BUILD" || true
+          test -d build/Build/Products/Release-iphonesimulator/PhoneScan.app
+      - name: Run and take pictures
+        run: |
+          mkdir shots
+          for i in $(seq 60); do curl -sf http://127.0.0.1:8770/status > shots/status.json && break; sleep 2; done
+          ID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; print([d['udid'] for v in json.load(sys.stdin)['devices'].values() for d in v if 'iPhone 16' in d['name']][-1])")
+          xcrun simctl boot $ID && xcrun simctl bootstatus $ID -b > /dev/null
+          xcrun simctl install $ID build/Build/Products/Release-iphonesimulator/PhoneScan.app
+          (xcrun simctl launch --console-pty $ID com.allenabraham.PhoneScan -didOnboard YES -robotURL http://127.0.0.1:8770 > shots/app.log 2>&1 || true) &
+          for i in $(seq 40); do sleep 3; xcrun simctl io $ID screenshot --type=jpeg shots/$(printf %02d $i).jpg > /dev/null 2>&1; grep -q "SHOT end" shots/app.log && break; done
+          cp server.log shots/; cp ~/Library/Logs/DiagnosticReports/PhoneScan* shots/ 2>/dev/null || true
+          tail -40 shots/app.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: photo-view
+          path: shots
