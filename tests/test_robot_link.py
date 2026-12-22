@@ -412,6 +412,88 @@ class RobotLinkTests(unittest.TestCase):
         finally:
             (self.out / "robot" / "splat.splat").unlink(missing_ok=True)
 
+    def test_scan_to_photo_view(self):
+        """A zipped scan goes in, a map with a photo view comes out: run.py and Brush are stand-ins here."""
+        import os
+        import shutil
+        import stat
+        import zipfile
+        from unittest import mock
+        root = Path(tempfile.mkdtemp())
+        # stand-in for run.py: the ready-made room, plus the files the photo step reads
+        (root / "run.py").write_text(f"""
+import json, shutil, sys
+from pathlib import Path
+import numpy as np
+print("[arkit] 28 frames"); print("[mvs] stereo 14/28 coverage=0.9 1s")
+out = Path(sys.argv[sys.argv.index("--out") + 1]) / Path(sys.argv[1]).name
+shutil.copytree({str(self.out)!r}, out)
+(out / "robot" / "reloc_map.npz").unlink(missing_ok=True); (out / "robot" / "splat.splat").unlink(missing_ok=True)
+(out / "dense").mkdir()
+shutil.copy(out / "robot" / "cameras_metric.json", out / "dense" / "cameras.json")
+sys.path.insert(0, {str(HERE.parent / "recon")!r})
+from mvs import write_ply
+rng = np.random.default_rng(0)
+write_ply(out / "dense" / "dense.ply", rng.uniform(-2, 2, (3000, 3)), rng.integers(0, 255, (3000, 3)).astype(np.uint8))
+""")
+        brush = root / "brush_app"                     # draws a bar only on a terminal, like the real one
+        brush.write_text(f"""#!{sys.executable}
+import sys
+from pathlib import Path
+import numpy as np
+a = sys.argv; data = Path(a[1]); out = Path(a[a.index("--export-path") + 1]) / a[a.index("--export-name") + 1]
+assert sys.stderr.isatty() and (data / "sparse/0/cameras.bin").exists() and len(list((data / "images").glob("*.jpg"))) == 28
+if (data.parent / "robot" / "break").exists(): sys.exit("out of memory")
+for i in (0, 15000, 30000): print(f"\\r\\x1b[2K[1s] ##   {{i}}/30000   Steps", end="", file=sys.stderr, flush=True)
+names = ["x","y","z","opacity","scale_0","scale_1","scale_2","rot_0","rot_1","rot_2","rot_3","f_dc_0","f_dc_1","f_dc_2"]
+v = np.zeros((500, 14), "<f4"); v[:, :3] = np.random.default_rng(1).uniform(-1.5, 1.5, (500, 3)); v[:, 2] += 1; v[:, 3] = 3; v[:, 4:7] = -4; v[:, 7] = 1
+out.write_bytes(("ply\\nformat binary_little_endian 1.0\\nelement vertex 500\\n" + "".join(f"property float {{n}}\\n" for n in names) + "end_header\\n").encode() + v.tobytes())
+""")
+        brush.chmod(brush.stat().st_mode | stat.S_IXUSR)
+        zp = root / "scan.zip"
+        with zipfile.ZipFile(zp, "w") as z:
+            z.writestr("frames.jsonl", "")
+        link = server.RobotLink(root / "maps", "Pioneer", server.Camera(), None, root / "captures")
+        seen = []
+        step = link._step
+        link._step = lambda s, d=0.0, state=None: (step(s, d, state), seen.append((s, d)))
+
+        def wait():
+            t = time.time()
+            while link.job["state"] not in ("done", "failed"):
+                self.assertLess(time.time() - t, 90, link.job)
+                time.sleep(0.1)
+        env = mock.patch.dict(os.environ, BRUSH=str(brush))
+        no_memory = mock.patch.dict(sys.modules, {"robot_link.memory": None})     # slow, and tested on its own
+        with mock.patch.object(server, "ROOT", root), env, no_memory:
+            link.ingest_upload("den", zp)
+            wait()
+            self.assertEqual((link.job["state"], link.job.get("error")), ("done", None))
+            self.assertEqual([s["state"] for s in link.job["steps"]], ["done"] * 6)
+            self.assertTrue(any(s == "map" and abs(d - 0.675) < 0.01 for s, d in seen), seen)
+            self.assertIn(("train", 0.5), seen)
+            self.assertEqual(link.splat_info()["bytes"] % 32, 0)
+            self.assertGreater(link.splat_info()["bytes"], 32 * 100)
+            self.assertEqual([(s["name"], s["photo"], s["can_make_photo"]) for s in link.scans()], [("den", True, True)])
+            # training breaks: the map stays usable, the reason is reported, and it can be tried again
+            den = root / "maps" / "den"
+            shutil.rmtree(den / "splat")
+            (den / "robot" / "splat.splat").unlink()
+            (den / "robot" / "break").touch()
+            link.job = {"state": "idle"}
+            link.add_photo_view("den")
+            wait()
+            self.assertIn("out of memory", link.job["error"])
+            self.assertEqual((link.job["state"], link.job["map"]), ("done", "den"))
+            self.assertEqual([s["state"] for s in link.job["steps"]], ["skipped"] * 3 + ["done", "failed", "waiting"])
+            (den / "robot" / "break").unlink()
+            link.job = {"state": "idle"}
+            link.add_photo_view("den")
+            wait()
+            self.assertIsNone(link.job.get("error"))
+            self.assertIsNotNone(link.splat_info())
+        shutil.rmtree(root)
+
     def test_http_server(self):
         img, C, _ = self.queries[0]
         robot_img = self.root / "robot_cam.jpg"

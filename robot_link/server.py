@@ -29,7 +29,10 @@ The app connects to http://<robot>:8770 and can:
          &x=&y=[&z=&yaw=]        optional pose prior in the map frame (e.g. from odometry); without
                                  one, a fix from the same source in the last 30 s is the prior
     POST /upload                 body = zipped Pioneer Home capture, header X-Capture-Name:
-                                 runs run.py --arkit, then builds the relocalization map
+                                 runs run.py --arkit, builds the relocalization map, then trains the photo
+                                 view (robot_link.photo; --no-photo to skip); /status "job" has each step's progress
+    POST /photo?map=X            make the photo view of a map that has none, or carry on with it
+    GET  /scans                  every map with what it has, and the address to type into the app
 
 Any humanoid works: pass --robot-urdf (plus --robot-forward if it doesn't face +x, as REP-103
 robots do) and the app draws that robot, with its name, instead of the Pioneer:
@@ -50,11 +53,13 @@ import os
 # any of them is imported.
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 import argparse
+import atexit
 import hashlib
 import json
 import math
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -347,7 +352,7 @@ def base_from_camera_matrix(spec: str) -> np.ndarray:
 
 class RobotLink:
     def __init__(self, maps: Path, name: str, camera: Camera, publisher: RosPublisher | None,
-                 captures: Path, robot_model: Path | None = None):
+                 captures: Path, robot_model: Path | None = None, make_photos: bool = True):
         self.maps_root = maps
         self.name = name
         self.robot_model = robot_model
@@ -361,6 +366,9 @@ class RobotLink:
         self.localizer: Localizer | None = None
         self.last: dict[str, dict] = {}
         self.job: dict = {"state": "idle"}
+        self.make_photos = make_photos
+        self.work = threading.Lock()                 # one scan at a time
+        self.children: list[subprocess.Popen] = []
         ready = self.available_maps()
         if ready:
             self.activate(ready[0])
@@ -570,32 +578,146 @@ class RobotLink:
         return {"map": self.active, "points": [[round(float(v), 3) for v in c["C"]] for c in cams],
                 "looks": [[round(float(v), 4) for v in c["R"][2]] for c in cams]}   # unit view directions
 
+    # ---- from a scan to a map with a photo view, one scan at a time
+
+    STEPS = [("unpack", "Unpacking the scan"), ("map", "Building the 3D map"), ("find", "Learning to find itself"),
+             ("prepare", "Preparing the photos"), ("train", "Training the photo view"), ("finish", "Adding it to the map")]
+
+    def _begin(self, name: str, skip: tuple = ()) -> None:
+        self.job = {"state": "starting", "name": name, "started": time.time(),
+                    "steps": [{"id": k, "title": t, "state": "skipped" if k in skip else "waiting", "done": 0.0}
+                              for k, t in self.STEPS]}
+
+    def _step(self, step: str, done: float = 0.0, state: str | None = None) -> None:
+        """Moves the job to `step`; everything before it is finished. New lists, so /status never sees half a change."""
+        ids = [k for k, _ in self.STEPS]
+        steps = []
+        for s in self.job["steps"]:
+            s = dict(s)
+            if s["state"] != "skipped":
+                if ids.index(s["id"]) < ids.index(step) or (s["id"] == step and done >= 1):
+                    s.update(state="done", done=1.0)
+                elif s["id"] == step:
+                    s.update(state="running", done=round(float(done), 3))
+            steps.append(s)
+        self.job = {**self.job, "steps": steps, **({"state": state} if state else {})}
+
+    def _fail(self, error: Exception, map_ready: str | None) -> None:
+        sys.stderr.write(f"[robot_link] {error}\n")
+        steps = [{**s, "state": "failed"} if s["state"] == "running" else s for s in self.job["steps"]]
+        # the map itself can be used without its photo view
+        self.job = {**self.job, "steps": steps, "error": str(error), "state": "done" if map_ready else "failed",
+                    **({"map": map_ready} if map_ready else {})}
+
+    def _reconstruct(self, dest: Path) -> Path:
+        """run.py, with its log lines turned into progress."""
+        marks = [("[arkit]", 0.02), ("[sfm] features", 0.08), ("[sfm] matching", 0.2), ("[sfm] mapping", 0.4), ("[sfm] registered", 0.45),
+                 ("[mvs] fused", 0.9), ("[mvs] wrote", 0.95), ("[robot_map]", 0.99)]
+        p = subprocess.Popen([sys.executable, "-u", str(ROOT / "run.py"), str(dest), "--arkit", "--out", str(self.maps_root)],
+                             cwd=ROOT, stdout=subprocess.PIPE, text=True, errors="replace")
+        self.children.append(p)
+        done, tail = 0.0, ""
+        for line in p.stdout:
+            sys.stdout.write(line)
+            tail = line.strip() or tail
+            m = re.match(r"\[mvs\] stereo (\d+)/(\d+)", line)
+            at = 0.45 + 0.45 * int(m[1]) / int(m[2]) if m else next((v for k, v in marks if line.startswith(k)), 0)
+            if at > done:
+                done = at
+                self._step("map", done)
+        p.stdout.close()
+        code = p.wait()
+        self.children.remove(p)
+        if code:
+            raise RuntimeError(f"building the map failed: {tail}")
+        return self.maps_root / dest.name
+
+    def _photo_view(self, out_dir: Path) -> None:
+        from .photo import make
+        started: list = []
+
+        def on_start(proc):
+            started.append(proc)
+            self.children.append(proc)
+        try:
+            make(out_dir, progress=lambda step, done: self._step(step, done, "making the photo view"), on_start=on_start)
+        finally:
+            for p in started:
+                self.children.remove(p)
+
     def ingest_upload(self, name: str, zip_path: Path) -> None:
-        """Unzip a capture, reconstruct it and build its relocalization map, in the background."""
+        """Unzip a capture, reconstruct it, build its relocalization map and its photo view, in the background."""
         def run():
-            try:
-                dest = self.captures / name
-                self.job = {"state": "unzipping", "name": name}
-                safe_extract(zip_path, dest)
-                self.job = {"state": "reconstructing", "name": name, "started": time.time()}
-                subprocess.run([sys.executable, str(ROOT / "run.py"), str(dest), "--arkit",
-                                "--out", str(self.maps_root)], check=True, cwd=ROOT)
-                out_dir = self.maps_root / dest.name
-                (out_dir / "source.txt").write_text(str(dest))
-                self.job = {"state": "building relocalization map", "name": name}
-                from .reloc_map import build
-                build(out_dir)
-                try:  # the learned-feature memory, where torch / kornia / open3d are installed
-                    from .memory import build as build_memory
-                    self.job = {"state": "building relocalization memory", "name": name}
-                    build_memory(out_dir)
-                except ImportError as e:
-                    sys.stderr.write(f"[robot_link] no relocalization memory ({e}): SIFT map only\n")
-                self.activate(out_dir.name)
-                self.job = {"state": "done", "name": name, "map": out_dir.name}
-            except Exception as e:  # report to the app instead of dying silently
-                self.job = {"state": "failed", "name": name, "error": str(e)}
+            with self.work:
+                ready = None
+                try:
+                    dest = self.captures / name
+                    self._begin(name, () if self.make_photos else ("prepare", "train", "finish"))
+                    self._step("unpack", state="unzipping")
+                    safe_extract(zip_path, dest)
+                    self._step("map", state="reconstructing")
+                    out_dir = self._reconstruct(dest)
+                    (out_dir / "source.txt").write_text(str(dest))
+                    self._step("find", state="building relocalization map")
+                    from .reloc_map import build
+                    build(out_dir)
+                    try:  # the learned-feature memory, where torch / kornia / open3d are installed
+                        from .memory import build as build_memory
+                        self._step("find", 0.3)
+                        build_memory(out_dir)
+                    except ImportError as e:
+                        sys.stderr.write(f"[robot_link] no relocalization memory ({e}): SIFT map only\n")
+                    self.activate(out_dir.name)
+                    ready = out_dir.name
+                    self._step("find", 1)
+                    self.job = {**self.job, "map": ready}
+                    if self.make_photos:
+                        for old in ("splat", "splat_work"):     # a re-sent scan has new cameras
+                            shutil.rmtree(out_dir / old, ignore_errors=True)
+                        (out_dir / "robot" / "splat.splat").unlink(missing_ok=True)
+                        self._photo_view(out_dir)
+                    self.job = {**self.job, "state": "done"}
+                except Exception as e:  # report to the app instead of dying silently
+                    self._fail(e, ready)
         threading.Thread(target=run, daemon=True).start()
+
+    def add_photo_view(self, name: str) -> None:
+        """Make (or carry on making) the photo view of a map that has none."""
+        def run():
+            with self.work:
+                try:
+                    self._begin(name, ("unpack", "map", "find"))
+                    self.job = {**self.job, "map": name}
+                    self._photo_view(self.maps_root / name)
+                    self.job = {**self.job, "state": "done"}
+                except Exception as e:
+                    self._fail(e, name)
+        threading.Thread(target=run, daemon=True).start()
+
+    def scans(self) -> list[dict]:
+        out = []
+        for name in self.available_maps():
+            d = self.maps_root / name
+            cams = d / "robot" / "cameras_metric.json"
+            out.append({"name": name, "active": name == self.active, "photo": (d / "robot" / "splat.splat").exists(),
+                        "can_make_photo": (d / "dense" / "cameras.json").exists(),
+                        "made": cams.stat().st_mtime if cams.exists() else None})
+        return out
+
+    def stop_children(self) -> None:
+        for p in list(self.children):
+            p.terminate()
+
+
+def lan_address(port: int) -> str:
+    """What to type into the app: this computer's address on the local network."""
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as k:
+        try:
+            k.connect(("192.0.2.1", 9))              # picks the outgoing interface; nothing is sent
+            return f"http://{k.getsockname()[0]}:{port}"
+        except OSError:
+            return f"http://127.0.0.1:{port}"
 
 
 # ----------------------------------------------------------------------------- HTTP
@@ -672,6 +794,9 @@ def make_handler(link: RobotLink):
                         return self._json(503, {"ok": False, "reason": str(e)})
                 if u.path == "/status":
                     return self._json(200, link.status())
+                if u.path == "/scans":
+                    from .photo import find_brush
+                    return self._json(200, {"address": lan_address(self.server.server_address[1]), "scans": link.scans(), "brush": find_brush() is not None})
                 if u.path == "/maps":
                     return self._json(200, {"maps": link.available_maps(), "active": link.active})
                 if u.path == "/map/info":
@@ -708,6 +833,14 @@ def make_handler(link: RobotLink):
                     if name not in link.available_maps():
                         return self._json(404, {"ok": False, "reason": f"no map named {name!r}"})
                     link.activate(name)
+                    return self._json(200, {"ok": True, "map": name})
+                if u.path == "/photo":
+                    name = q.get("map", [link.active or ""])[0]
+                    if name not in link.available_maps():
+                        return self._json(404, {"ok": False, "reason": f"no map named {name!r}"})
+                    if link.work.locked():
+                        return self._json(409, {"ok": False, "reason": "still working on another scan"})
+                    link.add_photo_view(name)
                     return self._json(200, {"ok": True, "map": name})
                 if u.path == "/localize":
                     source = q.get("source", ["robot"])[0]
@@ -762,6 +895,7 @@ def main() -> None:
     ap.add_argument("--camera", default="none",
                     help="none | realsense | ros:/camera/color/image_raw | file:img.jpg")
     ap.add_argument("--camera-K", default=None, help="fx,fy,cx,cy (for --camera file:...)")
+    ap.add_argument("--no-photo", action="store_true", help="don't train a photo view (Gaussian splat) for new scans")
     ap.add_argument("--ros", action="store_true", help="publish /initialpose and /pioneer_home/camera_pose")
     ap.add_argument("--base-from-camera", default="0.08 0 1.45 0 0 0",
                     help="camera mount on the robot base: 'x y z roll pitch yaw' (m, deg)")
@@ -791,11 +925,13 @@ def main() -> None:
     if a.robot_urdf:
         model = prepare_robot_model(a.robot_urdf, a.maps / "_robots", a.robot_forward, a.robot_gait, a.name)
     name = a.name or (_model_info(model)["name"] if model else None) or "Pioneer"
-    link = RobotLink(a.maps, name, cam, pub, a.captures, model)
+    link = RobotLink(a.maps, name, cam, pub, a.captures, model, not a.no_photo)
+    atexit.register(link.stop_children)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))      # so closing the Mac app stops the training too
     httpd = ThreadingHTTPServer((a.host, a.port), make_handler(link))
     print(f"[robot_link] {name} on http://{a.host}:{a.port}  map={link.active}  camera={cam.description}"
           f"  model={'built-in Pioneer' if not model else link.robot_info['name'] + ' (' + str(link.robot_info['joints']) + ' joints)'}"
-          f"  ros={'on' if pub else 'off'}")
+          f"  ros={'on' if pub else 'off'}\n[robot_link] in the app, connect to {lan_address(a.port)}", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

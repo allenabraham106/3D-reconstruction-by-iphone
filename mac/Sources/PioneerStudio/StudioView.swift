@@ -1,0 +1,155 @@
+import AppKit
+import SwiftUI
+
+struct StudioView: View {
+    @ObservedObject var studio: Studio
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            header
+            if case .stopped(let why) = studio.server {
+                Card {
+                    Text("The server isn't running").font(.headline)
+                    Text(why).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                    Button("Start it again") { studio.launch() }
+                }
+            }
+            if let steps = studio.job.steps, studio.isWorking || studio.job.error != nil { progress(steps) }
+            scans
+            Spacer(minLength: 0)
+        }
+        .padding(28)
+        .frame(width: 520, alignment: .topLeading)
+        .frame(minHeight: 560, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Circle().fill(studio.server == .running ? .green : .orange).frame(width: 9, height: 9)
+                Text(studio.server == .running ? "Ready for your phone" : studio.server == .starting ? "Starting…" : "Stopped")
+                    .foregroundStyle(.secondary)
+            }
+            if let address = studio.address, studio.server == .running {
+                HStack(spacing: 12) {
+                    Text(address).font(.system(size: 24, weight: .semibold, design: .rounded)).textSelection(.enabled)
+                    Button(copied ? "Copied" : "Copy") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(address, forType: .string)
+                        copied = true
+                        Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
+                    }
+                }
+                Text("In Pioneer Home, open Settings and enter this address. Your phone has to be on the same Wi-Fi.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func progress(_ steps: [Studio.Step]) -> some View {
+        Card {
+            HStack {
+                Text(studio.job.name ?? "Scan").font(.headline)
+                Spacer()
+                if studio.isWorking, let t = studio.job.started {
+                    TimelineView(.periodic(from: .now, by: 1)) { now in
+                        Text(Duration.seconds(max(0, now.date.timeIntervalSince1970 - t)).formatted(.time(pattern: .hourMinuteSecond)))
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+            }
+            ForEach(steps.filter { $0.state != "skipped" }) { StepRow(step: $0) }
+            if let error = studio.job.error {
+                Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                if studio.job.state == "done" {
+                    Text("The map itself is ready to use.").font(.callout).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var scans: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Your scans").font(.title3.weight(.semibold))
+            if studio.scans.isEmpty {
+                Text("None yet. Scan a room with Pioneer Home, then tap Send scan.").foregroundStyle(.secondary)
+            }
+            ForEach(studio.scans) { scan in
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(scan.name).fontWeight(.medium)
+                        Text(detail(scan)).font(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if !scan.photo, scan.can_make_photo {
+                        Button("Make photo view") { Task { await studio.makePhoto(scan) } }
+                            .disabled(studio.isWorking || !studio.hasBrush)
+                    }
+                    Button { studio.showInFinder(scan) } label: { Image(systemName: "folder") }
+                        .help("Show in Finder")
+                }
+                .padding(.vertical, 6)
+                Divider()
+            }
+            if !studio.hasBrush {
+                Text("Photo views need Brush. Download it from github.com/ArthurBrussee/brush/releases and leave it in Downloads.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            if let m = studio.message { Text(m).font(.callout).foregroundStyle(.red) }
+        }
+    }
+
+    private func detail(_ s: Studio.Scan) -> String {
+        var parts = [s.photo ? "Map and photo view" : "Map"]
+        if let t = s.made { parts.append(Date(timeIntervalSince1970: t).formatted(date: .abbreviated, time: .omitted)) }
+        if s.active { parts.append("in use") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+private struct StepRow: View {
+    let step: Studio.Step
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(step.title).foregroundStyle(step.state == "waiting" ? .secondary : .primary)
+                Spacer()
+                Text(label).monospacedDigit().foregroundStyle(step.state == "failed" ? .red : .secondary)
+            }
+            .font(.callout)
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.1))
+                    Capsule().fill(step.state == "failed" ? .red : step.state == "done" ? .green : .accentColor)
+                        .frame(width: g.size.width * min(1, max(0, step.done)))
+                }
+            }
+            .frame(height: 5)
+            .animation(.easeOut(duration: 0.4), value: step.done)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var label: String {
+        switch step.state {
+        case "done": return "Done"
+        case "failed": return "Failed"
+        case "running": return step.done > 0 ? "\(Int(step.done * 100))%" : "Working…"
+        default: return ""
+        }
+    }
+}
+
+private struct Card<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) { content }
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14))
+    }
+}

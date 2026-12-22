@@ -268,6 +268,22 @@ In short: open `ios/PhoneScan.xcodeproj`, pick your team, run it on the phone, s
 
 > Tested on a base iPhone 17 (no LiDAR): one basement scan of 785 frames went phone → map → robot link → back to the phone, live. LiDAR captures are only tested with synthetic data in the app's format.
 
+## Mac app: Pioneer Studio (`mac/`)
+
+One window that runs the robot link for you: the address to type into the phone, your scans, and a progress bar for each step from scan to photo view. It uses this checkout and its `.venv`, so do the [Quick start](#quick-start) first, then:
+
+```bash
+./mac/build.sh
+open "mac/Pioneer Studio.app"
+```
+
+When Pioneer Home sends a scan, the Mac builds the map, teaches it to find itself, then trains the photo view and adds it; the phone's Photo tab shows up by itself. The map can be used while the photo view is still training. Training uses [Brush](https://github.com/ArthurBrussee/brush/releases): download it once and leave it in Downloads. *Make photo view* does the same for a map you already have. Without the app:
+
+```bash
+python -m robot_link.server --maps out        # the same thing in Terminal (--no-photo skips the splat)
+python -m robot_link.photo out/basement       # one map's photo view
+```
+
 ## Robot link: localize the robot in the phone's map (`robot_link/`)
 
 <img src="docs/images/pioneer-home/map-light.webp" width="220" align="right">
@@ -286,7 +302,7 @@ In the app, open the **Robot** tab and connect to `http://<robot>:8770`; then us
 
 * **Localize robot**: the robot grabs a frame from its camera (the Pioneer's D455) and localizes it. With `--ros`, the fix is published as `/initialpose` (`PoseWithCovarianceStamped`, frame `map`), so nav2's AMCL or the robot's own SLAM can start, or restart, in the phone-built map. The camera pose also goes out on `/pioneer_home/camera_pose`.
 * **Localize this phone**: sends the phone's current camera view instead. You can test the whole loop with just a phone, before the robot is involved.
-* **Photo view** (3D / Top / **Photo** on the map): stand inside the room as a photoreal Gaussian splat. Drag to look, or tap the floor to walk there. **Pioneer is in the room**: it stands where it localized, walks where you walk with Follow me on, and walks the scan route when you tap the plane, with the camera trailing behind it. The view button switches to looking down from above with the ceiling off, or through its eyes. Furniture hides it properly: the scan's mesh is drawn invisibly first. The tab appears once a map has a splat, which today is trained separately: train one from the scan's photos with COLMAP poses (e.g. [Brush](https://github.com/ArthurBrussee/brush) on a Mac), then add it with `python -m robot_link.splat out/<map> --splat export.ply --images sparse/0/images.bin`. That matches the training cameras with the map's to fix the splat's position and scale, bakes in the shine and keeps the million splats that matter most (32 MB).
+* **Photo view** (3D / Top / **Photo** on the map): stand inside the room as a photoreal Gaussian splat. Drag to look, or tap the floor to walk there. **Pioneer is in the room**: it stands where it localized, walks where you walk with Follow me on, and walks the scan route when you tap the plane, with the camera trailing behind it. The view button switches to looking down from above with the ceiling off, or through its eyes. Furniture hides it properly: the scan's mesh is drawn invisibly first. The tab appears once a map has a splat. A Mac running [Pioneer Studio](#mac-app-pioneer-studio-mac) trains one after each scan; a splat trained some other way can be added with `python -m robot_link.splat out/<map> --splat export.ply --images sparse/0/images.bin`. That matches the training cameras with the map's to fix the splat's position and scale, bakes in the shine and keeps the million splats that matter most (32 MB).
 * **Follow me** (walking-figure button on the map): the phone localizes once, then ARKit tracks it, and Pioneer stands where you stand, and turns as you turn. A quiet new fix about every 6 s corrects drift. It is drawn 0.3 m behind the phone and kept on open floor, a small picture shows what the camera sees (tap to enlarge), and after you stop it stays put as "You are here".
 * **Live camera**: the video button on Home opens Pioneer's view, the robot camera's live feed (`GET /camera/stream`, MJPEG at about 10 fps, at most 960 px wide; one capture thread shared by all viewers, which only runs while someone is watching). **Localize from this view** runs a fix on what it shows.
 * **Send a scan to the robot**: uploads a capture; the robot runs `run.py --arkit` and builds the relocalization map itself.

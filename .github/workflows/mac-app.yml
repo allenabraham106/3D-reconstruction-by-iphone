@@ -1,0 +1,31 @@
+name: Mac app
+
+# Builds Pioneer Studio and keeps a picture of its window, talking to a made-up room.
+on:
+  workflow_dispatch:
+  push:
+    paths: ["mac/**", ".github/workflows/mac-app.yml"]
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: ./mac/build.sh
+      - run: pip install numpy pillow opencv-python-headless scipy
+      - name: Picture of the window
+        run: |
+          nohup python tests/photo_view_room.py 8770 > server.log 2>&1 &
+          for i in $(seq 60); do curl -sf http://127.0.0.1:8770/scans && break; sleep 2; done
+          "mac/Pioneer Studio.app/Contents/MacOS/PioneerStudio" --picture window.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-window
+          path: |
+            window.png
+            server.log
