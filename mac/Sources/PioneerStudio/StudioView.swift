@@ -106,31 +106,7 @@ struct StudioView: View {
             if studio.scans.isEmpty {
                 Text("None yet. Scan a room with Pioneer Home, then tap Send scan.").foregroundStyle(.secondary)
             }
-            ForEach(studio.scans) { scan in
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(scan.name).fontWeight(.medium)
-                        Text(detail(scan)).font(.callout).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if !scan.photo, scan.can_make_photo {
-                        Button("Make photo view") { Task { await studio.makePhoto(scan) } }
-                            .disabled(studio.isWorking || !studio.hasBrush)
-                    }
-                    if scan.physics == true || scan.can_make_physics == true {
-                        Button(studio.physics.state == "opening" && studio.physics.map == scan.name ? "Opening…" : "Physics") {
-                            Task { await studio.openPhysics(scan) }
-                        }
-                        .help(scan.physics == true ? "Walk Pioneer around this room and push the furniture"
-                              : "Turns this scan into a MuJoCo room with furniture that moves")
-                        .disabled(studio.physics.state != "closed" || (scan.physics != true && studio.isWorking))
-                    }
-                    Button { studio.showInFinder(scan) } label: { Image(systemName: "folder") }
-                        .help("Show in Finder")
-                }
-                .padding(.vertical, 6)
-                Divider()
-            }
+            ForEach(studio.scans) { row($0) }
             if !studio.hasBrush {
                 Text("Photo views need Brush. Download it from github.com/ArthurBrussee/brush/releases and leave it in Downloads.")
                     .font(.callout).foregroundStyle(.secondary)
@@ -142,6 +118,35 @@ struct StudioView: View {
             if let m = studio.physics.error { Text(m).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
             if let m = studio.message { Text(m).font(.callout).foregroundStyle(.red) }
         }
+    }
+
+    @ViewBuilder
+    private func row(_ scan: Studio.Scan) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(scan.name).fontWeight(.medium)
+                Text(detail(scan)).font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if !scan.photo, scan.can_make_photo {
+                Button("Make photo view") { Task { await studio.makePhoto(scan) } }
+                    .disabled(studio.isWorking || !studio.hasBrush)
+            }
+            if scan.physics == true || scan.can_make_physics == true { physicsButton(scan) }
+            Button { studio.showInFinder(scan) } label: { Image(systemName: "folder") }
+                .help("Show in Finder")
+        }
+        .padding(.vertical, 6)
+        Divider()
+    }
+
+    private func physicsButton(_ scan: Studio.Scan) -> some View {
+        let made = scan.physics == true, now = studio.physics
+        let opening = now.state == "opening" && now.map == scan.name
+        return Button(opening ? "Opening…" : "Physics") { Task { await studio.openPhysics(scan) } }
+            .help(made ? "Walk Pioneer around this room and push the furniture"
+                  : "Turns this scan into a MuJoCo room with furniture that moves")
+            .disabled(now.state != "closed" || (!made && studio.isWorking))
     }
 
     private func detail(_ s: Studio.Scan) -> String {

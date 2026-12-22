@@ -14,7 +14,11 @@ final class Studio: ObservableObject {
         var steps: [Step]?
     }
     /// The MuJoCo window.
-    struct Physics: Codable, Equatable { var state: String, map: String?, error: String? }
+    struct Physics: Codable, Equatable {
+        var state: String
+        var map: String?
+        var error: String?
+    }
     struct Status: Codable { let job: Job, physics: Physics? }
     struct Scan: Codable, Identifiable, Equatable {
         let name: String, active: Bool, photo: Bool, can_make_photo: Bool
