@@ -318,13 +318,18 @@ struct PhotoView: UIViewRepresentable {
         /// The view from behind the humanoid, looking at its chest. The camera stays on ground the scan or
         /// the humanoid has walked, which is where the splat looks right, and on this side of any wall.
         private func chaseEye(_ b: (p: SIMD2<Float>, yaw: Float)) -> Eye? {
+            // boxed in by its own trail (small rooms): look for a better place to stand
+            if !trail.isEmpty, trail.allSatisfy({ simd_distance($0, b.p) < 1.4 }) { trail = [] }
             if trail.isEmpty {
                 let ideal = b.p - Self.chase * SIMD2(cos(b.yaw), sin(b.yaw))
                 func cost(_ q: SIMD2<Float>) -> Float {
                     simd_distance(q, ideal) + 2 * abs(simd_distance(q, b.p) - Self.chase) + (occluder?.blocks(q, b.p) == true ? 10 : 0)
                 }
-                let seen = route.map { SIMD2($0.x, $0.y) }
-                trail = [seen.min { cost($0) < cost($1) } ?? ideal]
+                // somewhere the scan was filmed from if it's about right, else any clear floor around the humanoid
+                let seen = route.map { SIMD2($0.x, $0.y) }.map { ($0, cost($0)) }
+                let around = (0..<24).map { b.p + Self.chase * SIMD2(cos(b.yaw + Float($0) * .pi / 12), sin(b.yaw + Float($0) * .pi / 12)) }
+                    .filter { clearSpot(near: $0, reach: 0.05) != nil }.map { ($0, cost($0) + 0.8) }
+                trail = [(seen + around).min { $0.1 < $1.1 }?.0 ?? ideal]
             }
             var i = trail.lastIndex { simd_distance($0, b.p) >= Self.chase } ?? 0
             while i + 1 < trail.count, simd_distance(trail[i + 1], b.p) > 0.9, occluder?.blocks(trail[i], b.p) == true { i += 1 }

@@ -41,7 +41,7 @@ jobs:
                       command = MapCommand(kind: .flyThrough)
                       try? await Task.sleep(for: .seconds(4)); fputs("SHOT above-walking\\n", stderr)
                       angle = .behind
-                      try? await Task.sleep(for: .seconds(4)); fputs("SHOT behind-walking\\n", stderr)
+                      try? await Task.sleep(for: .seconds(10)); fputs("SHOT behind-walking\\n", stderr)
                       angle = .eyes
                       try? await Task.sleep(for: .seconds(3)); fputs("SHOT eyes\\n", stderr)
                       try? await Task.sleep(for: .seconds(3)); fputs("SHOT end\\n", stderr)

@@ -24,7 +24,13 @@ final class RobotModel {
         let axis: SIMD3<Float>
         let lower: Float
         let upper: Float
+        /// How the link before the joint sits in the model, and the joint's height, with every joint at zero.
+        var rest = simd_quatf(angle: 0, axis: SIMD3(0, 1, 0))
+        var height: Float = 0
     }
+
+    /// Holds the body; moves down as the legs open, so a foot stays on the floor.
+    private let body = SCNNode()
 
     // MARK: Loading
 
@@ -92,7 +98,8 @@ final class RobotModel {
         toYUp.position = SCNVector3(0, -(manifest.foot_z ?? 0), 0)   // e.g. hip-origin URDFs: feet at z = -0.84
         let facing = SCNNode()
         facing.eulerAngles = SCNVector3(0, 0, -atan2(fwd.count > 1 ? fwd[1] : 0, fwd.first ?? 1))
-        node.addChildNode(toYUp)
+        node.addChildNode(body)
+        body.addChildNode(toYUp)
         toYUp.addChildNode(facing)
 
         var linkNodes: [String: SCNNode] = [:]
@@ -121,6 +128,10 @@ final class RobotModel {
                 facing.addChildNode(linkNode)   // base_link
             }
             linkNodes[link.name] = linkNode
+        }
+        for side in ["left", "right"] {
+            guard let ankle = role(gait.ankle_pitch, side), let j = joints[ankle] else { continue }
+            (joints[ankle]!.rest, joints[ankle]!.height) = place(j)
         }
         stand()
     }
@@ -173,6 +184,14 @@ final class RobotModel {
         set(name, (abs(j.upper) >= abs(j.lower) ? amount : -amount))
     }
 
+    /// Turns the shoulder the opposite way to the same side's leg, whichever way the two axes point.
+    private func swingBack(_ shoulder: String, against hip: String, _ amount: Float) {
+        guard let a = joints[shoulder], let h = joints[hip] else { return }
+        let same = simd_dot(place(a).0.act(a.axis), place(h).0.act(h.axis)) > 0
+        let forward: Float = abs(h.upper) >= abs(h.lower) ? 1 : -1
+        set(shoulder, (same ? -forward : forward) * amount)
+    }
+
     /// A fraction of a joint's range on the side it bends most, e.g. fingers curling closed.
     private func bend(_ name: String, _ fraction: Float) {
         guard let j = joints[name] else { return }
@@ -184,25 +203,38 @@ final class RobotModel {
     /// Relaxed standing pose: soft knees, elbows a little bent, hands loosely curled.
     func stand() {
         for side in ["left", "right"] {
-            if let hip = role(gait.hip_pitch, side) { set(hip, 0) }
-            if let knee = role(gait.knee, side) { bend(knee, 0.07) }
-            if let ankle = role(gait.ankle_pitch, side) { set(ankle, 0) }
             if let elbow = role(gait.elbow, side) { bend(elbow, 0.12) }
         }
         for j in gait.curl ?? [] { bend(j, 0.25) }
+        stride(phase: 0, amount: 0)
+    }
+
+    /// Where a joint is in the body's frame right now: the turn of the link before it, and its height.
+    private func place(_ j: Joint) -> (simd_quatf, Float) {
+        guard let origin = j.node.parent else { return (j.rest, j.height) }
+        let t = origin.simdConvertTransform(matrix_identity_float4x4, to: body)
+        return (simd_quatf(t), t.columns.3.y)
     }
 
     /// One moment of the walk: `phase` advances by pi per step, `amount` fades it in from standing (0) to walking (1).
     func stride(phase: Float, amount: Float) {
+        var drop: Float?                                 // how far the lower foot has come off the floor
         for (side, offset) in [("left", Float(0)), ("right", Float.pi)] {
             let s = sin(phase + offset) * amount
             let lift = max(0, sin(phase + offset + .pi / 2)) * amount
-            // swing sign follows each joint's own limits, so any URDF's axis direction works
-            if let hip = role(gait.hip_pitch, side) { swing(hip, 0.32 * s) }
-            if let knee = role(gait.knee, side) { bend(knee, 0.07 + 0.32 * lift) }
-            if let ankle = role(gait.ankle_pitch, side) { swing(ankle, 0.18 * s) }
-            if let sh = role(gait.shoulder_pitch, side) { swing(sh, -0.28 * s) }
+            // radians; the sign follows each joint's own limits, so any URDF's axis direction works
+            if let hip = role(gait.hip_pitch, side) { swing(hip, 0.04 + 0.34 * s + 0.16 * lift) }
+            if let knee = role(gait.knee, side) { swing(knee, 0.08 + 0.55 * lift) }
+            if let sh = role(gait.shoulder_pitch, side), let hip = role(gait.hip_pitch, side) { swingBack(sh, against: hip, 0.28 * s) }
+            // turn the ankle back by as much as the leg has tipped it, so the sole stays level
+            if let ankle = role(gait.ankle_pitch, side), let j = joints[ankle] {
+                let (now, height) = place(j)
+                let q = now.inverse * j.rest
+                set(ankle, remainder(2 * atan2(simd_dot(q.imag, j.axis), q.real), 2 * .pi))
+                drop = min(drop ?? .infinity, max(0, height - j.height))
+            }
         }
+        body.simdPosition.y = -(drop ?? 0)
     }
 
     /// Plays a walking cycle for `duration` seconds (legs alternate, arms swing opposite).
