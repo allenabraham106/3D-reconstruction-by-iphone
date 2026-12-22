@@ -12,34 +12,28 @@ struct RobotPanel: View {
     private static let kinds: [UTType] = [UTType(filenameExtension: "urdf") ?? .data, .xml, .zip, .folder]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Your humanoid").font(.headline).foregroundStyle(.secondary)
+        VStack(spacing: 0) {
             stage
-            if let r = studio.robot {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(r.name).font(.system(size: 28, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.5)
-                    Text(String(format: "%.2f m tall · %d joints", r.height, r.joints)).foregroundStyle(.secondary)
-                    if !r.walks {
-                        Text("Its legs weren't recognised, so it glides instead of walking.").font(.callout).foregroundStyle(.secondary)
-                    }
+            VStack(spacing: 14) {
+                if let r = studio.robot { title(r) }
+                if studio.robots.count > 1 { chips }
+                Button { choosing = true } label: { Label("Add your humanoid…", systemImage: "plus") }
+                    .buttonStyle(StudioButton(solid: true, wide: true))
+                    .disabled(studio.isAddingRobot || studio.server != .running)
+                Text("Choose or drop a URDF, or a folder or .zip with its meshes.")
+                    .font(.system(size: 11.5)).foregroundStyle(Look.ink2)
+                if let m = studio.robotMessage {
+                    Text(m).font(.callout).foregroundStyle(Look.bad).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 }
-                if !r.builtin { own(r) }
             }
-            chips
-            Button { choosing = true } label: {
-                Label("Add your humanoid…", systemImage: "plus").frame(maxWidth: .infinity)
-            }
-            .controlSize(.large)
-            .buttonStyle(.borderedProminent)
-            .disabled(studio.isAddingRobot || studio.server != .running)
-            Text("A URDF file, or a folder or .zip with its meshes. You can also drop it here.")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if let m = studio.robotMessage {
-                Text(m).font(.callout).foregroundStyle(.red).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-            }
+            .padding(.horizontal, 28)
+            .padding(.bottom, 24)
         }
-        .padding(28)
-        .background(Color.primary.opacity(dropping ? 0.09 : 0.035))
+        .background {
+            RadialGradient(colors: [Look.glow, Look.wall], center: UnitPoint(x: 0.5, y: 0.36), startRadius: 20, endRadius: 460)
+                .ignoresSafeArea()
+        }
+        .overlay { if dropping { Rectangle().strokeBorder(Look.accent, lineWidth: 3).ignoresSafeArea() } }
         .fileImporter(isPresented: $choosing, allowedContentTypes: Self.kinds) { result in
             if case .success(let file) = result { Task { await studio.addRobot(file) } }
         }
@@ -50,10 +44,22 @@ struct RobotPanel: View {
         } isTargeted: { dropping = $0 }
     }
 
+    private func title(_ r: Studio.Robot) -> some View {
+        VStack(spacing: 5) {
+            Text(r.name).font(.system(size: 30, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.5)
+            Text(String(format: "%.2f m tall · %d joints", r.height, r.joints)).font(.callout).foregroundStyle(Look.ink2)
+            if !r.walks {
+                Text("Its legs weren't recognised, so it glides instead of walking.").font(.callout).foregroundStyle(Look.ink2)
+                    .multilineTextAlignment(.center)
+            }
+            if !r.builtin { own(r) }
+        }
+    }
+
     private var stage: some View {
         ZStack {
             if let model = studio.robotModel {
-                if picture, let still = RobotStage.still(model, size: CGSize(width: 324, height: 330)) {
+                if picture, let still = RobotStage.still(model, size: CGSize(width: 380, height: 440)) {
                     Image(nsImage: still)
                 } else if !picture {
                     RobotStage(model: model).id(studio.robotKey)
@@ -85,14 +91,15 @@ struct RobotPanel: View {
     private func chip(_ r: Studio.Robot) -> some View {
         let on = r.id == studio.robot?.id
         return HStack(spacing: 6) {
-            Image(systemName: on ? "checkmark.circle.fill" : "circle").foregroundStyle(on ? Color.accentColor : Color.secondary)
+            Image(systemName: on ? "checkmark.circle.fill" : "circle").foregroundStyle(on ? Look.accent : Look.ink2)
             Text(r.name).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 0)
         }
         .font(.callout)
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(Color.primary.opacity(on ? 0.10 : 0.04), in: RoundedRectangle(cornerRadius: 9))
+        .background(Look.card.opacity(on ? 1 : 0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(on ? Look.accent : Look.line, lineWidth: 1))
         .contentShape(Rectangle())
     }
 
@@ -103,8 +110,10 @@ struct RobotPanel: View {
             Button("Remove") { Task { await studio.removeRobot(r) } }
                 .help("Takes it out of Pioneer Studio. Your URDF stays where it is.")
         }
-        .buttonStyle(.link)
-        .font(.callout)
+        .buttonStyle(.plain)
+        .font(.callout.weight(.medium))
+        .foregroundStyle(Look.accent)
+        .padding(.top, 2)
     }
 }
 
@@ -170,14 +179,14 @@ struct RobotStage: NSViewRepresentable {
 
     /// A disc under the feet with an arrow for forward, so a robot facing the wrong way is easy to spot.
     private static func arrow(_ h: CGFloat) -> SCNNode {
-        let disc = SCNNode(geometry: SCNCylinder(radius: h * 0.3, height: 0.004))
+        let disc = SCNNode(geometry: SCNCylinder(radius: h * 0.27, height: 0.004))
         disc.geometry?.firstMaterial?.lightingModel = .constant
         disc.geometry?.firstMaterial?.diffuse.contents = NSColor.systemBlue.withAlphaComponent(0.22)
         disc.position.y = -0.004
         let path = NSBezierPath()
-        path.move(to: NSPoint(x: h * 0.52, y: 0))
-        path.line(to: NSPoint(x: h * 0.35, y: h * 0.10))
-        path.line(to: NSPoint(x: h * 0.35, y: -h * 0.10))
+        path.move(to: NSPoint(x: h * 0.42, y: 0))
+        path.line(to: NSPoint(x: h * 0.30, y: h * 0.08))
+        path.line(to: NSPoint(x: h * 0.30, y: -h * 0.08))
         path.close()
         let tip = SCNNode(geometry: SCNShape(path: path, extrusionDepth: 0.002))
         tip.geometry?.firstMaterial?.lightingModel = .constant

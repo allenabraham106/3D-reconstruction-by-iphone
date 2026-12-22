@@ -12,20 +12,22 @@ struct StudioView: View {
     var body: some View {
         HStack(spacing: 0) {
             RobotPanel(studio: studio, picture: picture).frame(width: 380)
-            Divider()
+            Rectangle().fill(Look.line).frame(width: 1)
             if picture { work } else { ScrollView { work } }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .foregroundStyle(Look.ink)
+        .background(Look.paper)
+        .tint(Look.accent)
     }
 
     private var work: some View {
-        VStack(alignment: .leading, spacing: 22) {
+        VStack(alignment: .leading, spacing: 16) {
             header
             if case .stopped(let why) = studio.server {
                 Card {
                     Text("The server isn't running").font(.headline)
-                    Text(why).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-                    Button("Start it again") { studio.launch() }
+                    Text(why).font(.callout).foregroundStyle(Look.ink2).textSelection(.enabled)
+                    Button("Start it again") { studio.launch() }.buttonStyle(StudioButton(solid: true))
                 }
             }
             if let steps = studio.job.steps, studio.isWorking || studio.job.error != nil { progress(steps) }
@@ -33,8 +35,11 @@ struct StudioView: View {
             if studio.scans.isEmpty, !studio.isWorking { firstSteps } else { scans }
             Spacer(minLength: 0)
         }
-        .padding(28)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .padding(.horizontal, 28)
+        .padding(.top, 40)
+        .padding(.bottom, 28)
+        .frame(maxWidth: 760, alignment: .topLeading)
+        .frame(maxWidth: .infinity)
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.zip]) { result in
             if case .success(let file) = result { Task { await studio.add(file) } }
         }
@@ -42,29 +47,30 @@ struct StudioView: View {
 
     /// What to do before there is anything to list.
     private var firstSteps: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text("Get started").font(.title3.weight(.semibold))
+        Card(spacing: 18) {
+            Text("Get started").font(.system(size: 17, weight: .semibold))
             step(1, "Pick your humanoid", "Use Pioneer, or add your own robot's URDF on the left. Your phone shows the same one.")
             step(2, "Connect your phone", "Open Pioneer Home and enter the address above in the Robot tab.")
             step(3, "Scan a room", "Walk around it with your phone, then tap Send scan. This Mac builds the map and the photo view.")
             addScan
-            if let m = studio.message { Text(m).font(.callout).foregroundStyle(.red) }
+            if let m = studio.message { Text(m).font(.callout).foregroundStyle(Look.bad) }
         }
     }
 
     private func step(_ n: Int, _ title: String, _ text: String) -> some View {
         HStack(alignment: .top, spacing: 14) {
             Text("\(n)").font(.callout.weight(.semibold)).frame(width: 26, height: 26)
-                .background(Color.accentColor.opacity(0.18), in: Circle())
+                .background(Look.soft, in: Circle())
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).fontWeight(.medium)
-                Text(text).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(text).font(.callout).foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
     private var addScan: some View {
         Button(studio.isAdding ? "Adding…" : "Add a scan…") { choosing = true }
+            .buttonStyle(StudioButton())
             .help("A scan's .zip, saved or AirDropped from Pioneer Home")
             .disabled(studio.isAdding || studio.isWorking || studio.server != .running)
     }
@@ -79,24 +85,27 @@ struct StudioView: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        Card(spacing: 10) {
             HStack(spacing: 8) {
-                Circle().fill(studio.server == .running ? .green : .orange).frame(width: 9, height: 9)
+                Circle().fill(studio.server == .running ? Look.good : .orange).frame(width: 8, height: 8)
                 Text(studio.server == .running ? "Ready for your phone" : studio.server == .starting ? "Starting…" : "Stopped")
-                    .foregroundStyle(.secondary)
+                    .font(.callout).foregroundStyle(Look.ink2)
             }
             if let address = studio.address, studio.server == .running {
                 HStack(spacing: 12) {
-                    Text(address).font(.system(size: 24, weight: .semibold, design: .rounded)).textSelection(.enabled)
+                    Text(address).font(.system(size: 25, weight: .semibold)).monospacedDigit().lineLimit(1)
+                        .minimumScaleFactor(0.6).textSelection(.enabled)
+                    Spacer(minLength: 0)
                     Button(copied ? "Copied" : "Copy") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(address, forType: .string)
                         copied = true
                         Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
                     }
+                    .buttonStyle(StudioButton())
                 }
-                Text("In Pioneer Home, enter this address in the Robot tab. Your phone has to be on the same Wi-Fi.")
-                    .font(.callout).foregroundStyle(.secondary)
+                Text("Enter this in Pioneer Home, in the Robot tab, on the same Wi-Fi.")
+                    .font(.callout).foregroundStyle(Look.ink2)
             }
         }
     }
@@ -110,10 +119,10 @@ struct StudioView: View {
     private func finished(_ time: String) -> some View {
         Card {
             HStack(spacing: 10) {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).font(.title2)
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(Look.good).font(.title2)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(studio.job.name.map(Self.title) ?? "Your scan") is ready").font(.headline)
-                    Text("It took \(time).").font(.callout).foregroundStyle(.secondary)
+                    Text("It took \(time).").font(.callout).foregroundStyle(Look.ink2)
                 }
             }
         }
@@ -127,50 +136,58 @@ struct StudioView: View {
                 if studio.isWorking, let t = studio.job.started {
                     TimelineView(.periodic(from: .now, by: 1)) { now in
                         Text(Duration.seconds(max(0, now.date.timeIntervalSince1970 - t)).formatted(.time(pattern: .hourMinuteSecond)))
-                            .monospacedDigit().foregroundStyle(.secondary)
+                            .monospacedDigit().foregroundStyle(Look.ink2)
                     }
                 }
             }
             ForEach(steps.filter { $0.state != "skipped" }) { StepRow(step: $0) }
             if let error = studio.job.error {
-                Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                Text(error).font(.callout).foregroundStyle(Look.bad).textSelection(.enabled)
                 if studio.job.state == "done" {
-                    Text("The map itself is ready to use.").font(.callout).foregroundStyle(.secondary)
+                    Text("The map itself is ready to use.").font(.callout).foregroundStyle(Look.ink2)
                 }
             }
         }
     }
 
     private var scans: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        Card(spacing: 10) {
             HStack {
-                Text("Your scans").font(.title3.weight(.semibold))
+                Text("Your scans").font(.system(size: 17, weight: .semibold))
                 Spacer()
                 addScan
             }
-            if studio.scans.isEmpty {
-                Text("Your first one is on its way.").foregroundStyle(.secondary)
-            }
+            if studio.scans.isEmpty { note("Your first one is on its way.") }
             ForEach(studio.scans) { row($0) }
             if !studio.hasBrush {
-                Text("Photo views need Brush. Download it from github.com/ArthurBrussee/brush/releases and leave it in Downloads.")
-                    .font(.callout).foregroundStyle(.secondary)
+                note("Photo views need Brush. Download it from github.com/ArthurBrussee/brush/releases and leave it in Downloads.")
             }
             if studio.physics.state == "open" {
-                Text("In the physics window: arrow keys walk \(studio.robot?.name ?? "Pioneer"), drag turns the view, scroll zooms, Backspace starts over.")
-                    .font(.callout).foregroundStyle(.secondary)
+                note("In the physics window: arrow keys walk \(studio.robot?.name ?? "Pioneer"), drag turns the view, scroll zooms, Backspace starts over.")
             }
-            if let m = studio.physics.error { Text(m).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
-            if let m = studio.message { Text(m).font(.callout).foregroundStyle(.red) }
+            if let m = studio.physics.error { Text(m).font(.callout).foregroundStyle(Look.bad).textSelection(.enabled) }
+            if let m = studio.message { Text(m).font(.callout).foregroundStyle(Look.bad) }
         }
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text).font(.callout).foregroundStyle(Look.ink2).fixedSize(horizontal: false, vertical: true)
     }
 
     @ViewBuilder
     private func row(_ scan: Studio.Scan) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(Self.title(scan.name)).fontWeight(.medium).help(scan.name)
-                Text(detail(scan)).font(.callout).foregroundStyle(.secondary)
+        Rectangle().fill(Look.line).frame(height: 1)
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(Self.title(scan.name)).font(.system(size: 14, weight: .medium)).lineLimit(1).help(scan.name)
+                    if scan.active {
+                        Text("On your phone").font(.system(size: 11, weight: .medium)).foregroundStyle(Look.accent)
+                            .padding(.horizontal, 8).padding(.vertical, 2)
+                            .background(Look.accent.opacity(0.13), in: Capsule()).fixedSize()
+                    }
+                }
+                Text(detail(scan)).font(.callout).foregroundStyle(Look.ink2)
             }
             Spacer()
             if !scan.photo, scan.can_make_photo {
@@ -181,8 +198,8 @@ struct StudioView: View {
             Button { studio.showInFinder(scan) } label: { Image(systemName: "folder") }
                 .help("Show in Finder")
         }
-        .padding(.vertical, 6)
-        Divider()
+        .buttonStyle(StudioButton())
+        .padding(.vertical, 4)
     }
 
     private func physicsButton(_ scan: Studio.Scan) -> some View {
@@ -198,52 +215,62 @@ struct StudioView: View {
         var parts = [s.photo ? "Map and photo view" : "Map"]
         if let t = s.made { parts.append(Date(timeIntervalSince1970: t).formatted(date: .abbreviated, time: .omitted)) }
         if s.physics == true { parts.append("physics") }
-        if s.active { parts.append("in use") }
         return parts.joined(separator: " · ")
     }
 }
 
+/// A tick when it's done; only the step that's running gets a bar.
 private struct StepRow: View {
     let step: Studio.Step
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text(step.title).foregroundStyle(step.state == "waiting" ? .secondary : .primary)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: icon).font(.system(size: 14)).foregroundStyle(tint).frame(width: 18)
+                Text(step.title).foregroundStyle(step.state == "waiting" ? Look.ink2 : Look.ink)
+                    .fontWeight(step.state == "running" ? .medium : .regular)
                 Spacer()
-                Text(label).monospacedDigit().foregroundStyle(step.state == "failed" ? .red : .secondary)
+                Text(label).monospacedDigit().foregroundStyle(step.state == "failed" ? Look.bad : Look.ink2)
             }
-            .font(.callout)
-            GeometryReader { g in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.primary.opacity(0.1))
-                    Capsule().fill(step.state == "failed" ? .red : step.state == "done" ? .green : .accentColor)
-                        .frame(width: g.size.width * min(1, max(0, step.done)))
+            if step.state == "running" {
+                GeometryReader { g in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Look.soft)
+                        Capsule().fill(Look.accent).frame(width: g.size.width * min(1, max(0, step.done)))
+                    }
                 }
+                .frame(height: 6)
+                .padding(.leading, 28)
+                .animation(.easeOut(duration: 0.4), value: step.done)
             }
-            .frame(height: 5)
-            .animation(.easeOut(duration: 0.4), value: step.done)
         }
         .accessibilityElement(children: .combine)
     }
 
+    private var icon: String {
+        switch step.state {
+        case "done": return "checkmark.circle.fill"
+        case "failed": return "exclamationmark.circle.fill"
+        case "running": return "circle.dotted"
+        default: return "circle"
+        }
+    }
+
+    private var tint: Color {
+        switch step.state {
+        case "done": return Look.good
+        case "failed": return Look.bad
+        case "running": return Look.accent
+        default: return Look.line
+        }
+    }
+
     private var label: String {
         switch step.state {
-        case "done": return "Done"
+        case "done": return ""
         case "failed": return "Failed"
         case "running": return step.done > 0 ? "\(Int(step.done * 100))%" : "Working…"
         default: return ""
         }
-    }
-}
-
-private struct Card<Content: View>: View {
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) { content }
-            .padding(18)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14))
     }
 }

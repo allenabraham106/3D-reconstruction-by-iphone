@@ -10,6 +10,7 @@ struct PioneerStudioApp: App {
             StudioView(studio: delegate.studio)
                 .frame(minWidth: 900, idealWidth: 1000, minHeight: 640, idealHeight: 720)
         }
+        .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
         .defaultSize(width: 1000, height: 720)
     }
@@ -28,7 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let size = NSSize(width: 1000, height: 760)
                 let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
                 let view = NSHostingView(rootView: StudioView(studio: studio, picture: true).frame(width: size.width, height: size.height))
-                window.appearance = NSAppearance(named: .darkAqua)
+                window.appearance = NSAppearance(named: args.contains("--dark") ? .darkAqua : .aqua)
                 window.contentView = view
                 window.orderFrontRegardless()
                 try? await Task.sleep(for: .seconds(2))

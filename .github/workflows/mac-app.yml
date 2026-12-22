@@ -26,7 +26,7 @@ jobs:
           # someone else's robot, added the way the button does it
           pip install trimesh networkx fast-simplification pycollada
           curl -sf -X POST -H "X-Pioneer-Studio: 1" "http://127.0.0.1:8770/robots/add?path=$PWD/tests/box_bot.urdf"
-          "$app" --picture window_own.png
+          "$app" --picture window_own.png --dark
           "$app" & sleep 12; screencapture -x window_live.png || true; kill %2 2>/dev/null || kill $! || true
       - name: Open the physics room
         run: |
