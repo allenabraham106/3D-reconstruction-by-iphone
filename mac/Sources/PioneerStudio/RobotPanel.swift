@@ -149,7 +149,7 @@ struct RobotStage: NSViewRepresentable {
         camera.camera = SCNCamera()
         camera.camera?.fieldOfView = 26
         camera.camera?.zNear = 0.05
-        camera.position = SCNVector3(0, h * 0.72, h * 2.75)
+        camera.position = SCNVector3(0, h * 0.72, h * 2.5)
         camera.look(at: SCNVector3(0, h * 0.49, 0))
         s.rootNode.addChildNode(camera)
 
@@ -175,9 +175,9 @@ struct RobotStage: NSViewRepresentable {
         disc.geometry?.firstMaterial?.diffuse.contents = NSColor.systemBlue.withAlphaComponent(0.22)
         disc.position.y = -0.004
         let path = NSBezierPath()
-        path.move(to: NSPoint(x: h * 0.40, y: 0))
-        path.line(to: NSPoint(x: h * 0.32, y: h * 0.05))
-        path.line(to: NSPoint(x: h * 0.32, y: -h * 0.05))
+        path.move(to: NSPoint(x: h * 0.52, y: 0))
+        path.line(to: NSPoint(x: h * 0.35, y: h * 0.10))
+        path.line(to: NSPoint(x: h * 0.35, y: -h * 0.10))
         path.close()
         let tip = SCNNode(geometry: SCNShape(path: path, extrusionDepth: 0.002))
         tip.geometry?.firstMaterial?.lightingModel = .constant

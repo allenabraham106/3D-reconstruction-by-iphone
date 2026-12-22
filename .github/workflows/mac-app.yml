@@ -27,6 +27,7 @@ jobs:
           pip install trimesh networkx fast-simplification pycollada
           curl -sf -X POST -H "X-Pioneer-Studio: 1" "http://127.0.0.1:8770/robots/add?path=$PWD/tests/box_bot.urdf"
           "$app" --picture window_own.png
+          "$app" & sleep 12; screencapture -x window_live.png || true; kill %2 2>/dev/null || kill $! || true
       - name: Open the physics room
         run: |
           python -m robot_link.physics --setup          # what the Physics button does the first time
@@ -51,5 +52,6 @@ jobs:
           path: |
             window.png
             window_own.png
+            window_live.png
             server.log
             play.log

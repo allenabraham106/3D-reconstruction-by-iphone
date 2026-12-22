@@ -25,10 +25,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let i = args.firstIndex(of: "--picture"), i + 1 < args.count {
             Task {
                 guard await studio.refresh() else { print("no server"); exit(1) }
-                let r = ImageRenderer(content: StudioView(studio: studio, picture: true).frame(width: 1000, height: 760))
-                r.scale = 2
-                guard let tiff = r.nsImage?.tiffRepresentation,
-                      let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else { exit(1) }
+                let size = NSSize(width: 1000, height: 760)
+                let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
+                let view = NSHostingView(rootView: StudioView(studio: studio, picture: true).frame(width: size.width, height: size.height))
+                window.appearance = NSAppearance(named: .darkAqua)
+                window.contentView = view
+                window.orderFrontRegardless()
+                try? await Task.sleep(for: .seconds(2))
+                guard let shot = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
+                view.cacheDisplay(in: view.bounds, to: shot)
+                guard let png = shot.representation(using: .png, properties: [:]) else { exit(1) }
                 do { try png.write(to: URL(fileURLWithPath: args[i + 1])); exit(0) } catch { print(error); exit(1) }
             }
             return
