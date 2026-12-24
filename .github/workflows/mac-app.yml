@@ -32,6 +32,7 @@ jobs:
         run: |
           python -m robot_link.physics --setup          # what the Physics button does the first time
           python -c "import clip, coacd, open3d; from ultralytics import YOLOE"
+          python tests/test_sim_mujoco.py -v SimMujocoTests.test_finds_places_from_words
           python - <<'PY'
           import subprocess, sys
           from pathlib import Path

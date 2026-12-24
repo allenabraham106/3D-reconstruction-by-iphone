@@ -11,6 +11,7 @@ Needs the packages in sim/mujoco/requirements.txt; the tests are skipped when on
 """
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 import sys
 import tempfile
@@ -244,6 +245,7 @@ class SimMujocoTests(unittest.TestCase):
         q = play.listen(io.StringIO('{"go": [1, 2, 0.5], "name": "a"}\nnonsense\n{"go": [1, 2]}\n{"stop": true}\n'))
         self.assertEqual([q.get(timeout=5), q.get(timeout=5)], [{"go": [1.0, 2.0, 0.5], "name": "a"}, {"stop": True}])
 
+    @unittest.skipUnless(importlib.util.find_spec("open3d"), "needs open3d")
     def test_finds_places_from_words(self):
         """The search around the detector: what counts as found, and where in 3D it is."""
         import json
