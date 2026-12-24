@@ -78,6 +78,7 @@ def main():
     link.last["robot"] = dict(ok=True, reason="test", x=-0.5, y=0.95, z=1.2, yaw_deg=90.0, inliers=99, matches=120)
     link._begin("basement")                          # a scan on its way, for the Mac app's window
     link._step("train", 0.42, "making the photo view")
+    link.window = {"state": "open", "map": "basement", "go": {"state": "walking", "name": "the treadmill"}}      # and its Go to box
     print(f"{len(g):,} splats; room {ROOM}; boxes {[b[:2] for b in BOXES]}", flush=True)
     if len(sys.argv) > 1:
         server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), server.make_handler(link)).serve_forever()

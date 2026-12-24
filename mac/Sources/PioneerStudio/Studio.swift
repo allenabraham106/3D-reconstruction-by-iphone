@@ -15,9 +15,17 @@ final class Studio: ObservableObject {
     }
     /// The MuJoCo window.
     struct Physics: Codable, Equatable {
+        /// Where the robot was sent, and how that's going.
+        struct Go: Codable, Equatable {
+            var state: String
+            var name: String?
+            var done: Double?
+            var error: String?
+        }
         var state: String
         var map: String?
         var error: String?
+        var go: Go?
     }
     struct Status: Codable { let job: Job, physics: Physics? }
     struct Scan: Codable, Identifiable, Equatable {
@@ -162,6 +170,12 @@ final class Studio: ObservableObject {
 
     /// Opens the scan's MuJoCo room, making it first if there is none.
     func openPhysics(_ scan: Scan) async { await post("physics", scan) }
+
+    /// "the treadmill": walks the robot there in the open physics room.
+    func go(to phrase: String) async {
+        message = await send("goto", ["to": phrase])
+        await refresh()
+    }
 
     private func post(_ path: String, _ scan: Scan) async {
         message = await send(path, ["map": scan.name])

@@ -4,7 +4,7 @@ name: Mac app
 on:
   workflow_dispatch:
   push:
-    paths: ["mac/**", "sim/mujoco/play.py", "robot_link/physics.py", "robot_link/robots.py", "ios/PhoneScan/PioneerModel.swift", ".github/workflows/mac-app.yml"]
+    paths: ["mac/**", "sim/mujoco/play.py", "sim/mujoco/walk_to.py", "sim/mujoco/find_place.py", "robot_link/physics.py", "robot_link/robots.py", "ios/PhoneScan/PioneerModel.swift", ".github/workflows/mac-app.yml"]
 
 jobs:
   build:

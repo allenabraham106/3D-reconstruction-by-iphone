@@ -286,6 +286,8 @@ python -m robot_link.photo out/basement       # one map's photo view
 
 **Physics** on a scan opens it as a MuJoCo room with Pioneer inside: W A S D or the arrow keys walk it around, walls stop it, and it pushes the couch, the table or a pillow out of the way. The first click makes the room (it finds the furniture in your photos and gives each piece its own shape and weight); after that it opens right away. The very first time, it also installs MuJoCo and the furniture finder (ultralytics, AGPL-3.0) into `.venv` and downloads about 700 MB of weights. Pioneer slides on its feet with an animated walk; it doesn't balance. In Terminal: `python -m robot_link.physics out/basement --open`.
 
+**Go to…** While the physics room is open, type what you want in Pioneer Studio ("the treadmill", "the sink", "the plant by the window") and Pioneer finds it in the scan's photos, plans a way around the furniture as it stands now, walks there and turns to it. It isn't limited to the furniture list: any words work, though things are found by what they are, so colours and "the left one" are hit and miss. If the thing isn't in the scan it usually says so (now and then it picks a lookalike), and if the way is too narrow it stops as close as it can get. The first phrase in a scan looks through the photos once (about a minute and a half on 4 CPU cores); after that it takes a few seconds. It runs on this computer, without an NVIDIA GPU.
+
 ## Robot link: localize the robot in the phone's map (`robot_link/`)
 
 <img src="docs/images/pioneer-home/map-light.webp" width="220" align="right">

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -103,7 +104,45 @@ def viewer_command(out_dir: Path, robot: Path | None = None) -> list[str]:
         if not python.exists():
             raise RuntimeError("MuJoCo's mjpython is missing next to this Python: run python -m robot_link.physics --setup")
     return [str(python), str(SIM / "play.py"), str(scene_dir(out_dir).resolve()),
-            *(["--robot", str(Path(robot).resolve())] if robot else [])]
+            "--orders", *(["--robot", str(Path(robot).resolve())] if robot else [])]
+
+
+class Places:
+    """Finds what someone typed in one map (sim/mujoco/find_place.py), in its own process that stays ready for the next phrase."""
+
+    def __init__(self, out_dir: Path, on_look=lambda done: None):
+        CACHE.mkdir(parents=True, exist_ok=True)                    # where the detector's weights are
+        env = {**os.environ, "YOLO_AUTOINSTALL": "false", "PYTHONUNBUFFERED": "1"}
+        self.on_look = on_look
+        self.process = subprocess.Popen(places_command(out_dir), cwd=CACHE, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True, errors="replace")
+
+    def find(self, phrase: str) -> dict:
+        """{"found": bool, "phrase", "at": [x, y, z], ...}. The first time in a map it looks through the photos."""
+        tail = ""
+        try:
+            self.process.stdin.write(" ".join(phrase.split()) + "\n")
+            self.process.stdin.flush()
+            for line in self.process.stdout:
+                if line.startswith('{"found"'):
+                    return json.loads(line)
+                if line.startswith("looking "):
+                    self.on_look(float(line.split()[1]))
+                else:
+                    tail = line.strip() or tail
+        except OSError:
+            pass
+        raise RuntimeError(f"Looking through the photos failed: {tail}")
+
+    def close(self) -> None:
+        self.process.terminate()
+        self.process.wait()
+        self.process.stdin.close()
+        self.process.stdout.close()
+
+
+def places_command(out_dir: Path) -> list[str]:
+    return [sys.executable, str(SIM / "find_place.py"), str(Path(out_dir).resolve()), "--serve"]
 
 
 def main() -> None:

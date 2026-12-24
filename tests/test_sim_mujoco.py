@@ -214,6 +214,67 @@ class SimMujocoTests(unittest.TestCase):
         x, y, yaw = play.Game(scene).at                                        # picks its own start, clear of the table
         self.assertGreater(max(TABLE[0] - x, x - TABLE[1], TABLE[2] - y, y - TABLE[3]), 0.2)
 
+    def check_walks(self, scene):
+        """Sent across the room, Pioneer goes around the table without touching it, wherever the table is now."""
+        import play
+        g = play.Game(scene, at=(-1.4, 0.0, 0.0))
+        table = next(iter(g.free))
+        x0, y0 = (TABLE[0] + TABLE[1]) / 2, (TABLE[2] + TABLE[3]) / 2
+
+        def walk(to, name="there"):
+            g.guide.to(to, name)
+            for _ in range(60 * 40):
+                if g.guide.state != "walking":
+                    break
+                g.step(*g.guide.way())
+            return g.guide.state
+        before = g.d.xpos[table].copy()
+        self.assertEqual(walk((1.5, y0, 0.5)), "there")
+        x, y, yaw = g.at
+        self.assertLess(np.hypot(x - 1.5, y - y0), 1.2)
+        self.assertLess(abs(g.guide._angle(np.arctan2(y0 - y, 1.5 - x) - yaw)), 0.1, "faces it")
+        self.assertLess(np.abs(g.d.xpos[table] - before).max(), 0.01, "went around the table")
+        self.assertEqual(walk((9.0, 9.0, 0.5)), "no way")
+        k = g.m.jnt_qposadr[g.m.body_jntadr[table]]
+        g.d.qpos[k + 1] += 0.5; play.mujoco.mj_forward(g.m, g.d)               # the table was pushed: its new place is what counts
+        g.guide.to((x0, y0, 0.4), "the table")
+        np.testing.assert_allclose(g.guide.now[:2], [x0, y0 + 0.5], atol=0.03)
+        self.assertEqual(walk((x0, y0, 0.4)), "there")
+        import io
+        q = play.listen(io.StringIO('{"go": [1, 2, 0.5], "name": "a"}\nnonsense\n{"go": [1, 2]}\n{"stop": true}\n'))
+        self.assertEqual([q.get(timeout=5), q.get(timeout=5)], [{"go": [1.0, 2.0, 0.5], "name": "a"}, {"stop": True}])
+
+    def test_finds_places_from_words(self):
+        """The search around the detector: what counts as found, and where in 3D it is."""
+        import json
+        import find_place
+        self.assertEqual([find_place.words(p) for p in ("Please walk over to the treadmill!", "Can you go to the sink?", "a globe", "where is the lamp", "go")],
+                         ["the treadmill", "the sink", "a globe", "the lamp", "go"])
+        import shutil
+        scan = Path(self.tmp.name) / "words"
+        shutil.copytree(self.robot, scan / "robot")
+        t, top = TABLE, float(trimesh.load(self.robot / "mesh_metric.ply", process=False).vertices[:, 2].max())
+        mid = np.array([(t[0] + t[1]) / 2, (t[2] + t[3]) / 2])
+        # cameras held sideways, looking straight down at the table from under the ceiling
+        cams = [dict(name=f"{i}.jpg", R=[[0, 1, 0], [1, 0, 0], [0, 0, -1]], C=[mid[0] + .1 * i, mid[1], min(top, 2.2) - 0.2], w=640, h=480, fx=300, fy=300, cx=320, cy=240) for i in range(3)]
+        (scan / "robot" / "cameras_metric.json").write_text(json.dumps(cams))
+        f = find_place.Finder(scan)
+        e = np.eye(4) * 5
+        box = np.tile([0.45, 0.45, 0.55, 0.55], (4, 1)).astype(np.float32)
+        frame = np.array([0, 1, 2, 0])
+        at = f._lift(frame, box)
+        self.assertLess(np.abs(at[0, :2] - mid).max(), 0.05); self.assertGreater(at[0, 2], 0.1)
+        f.cache.parent.mkdir(exist_ok=True)
+        np.savez(f.cache, frame=frame, vector=np.array([e[0], e[0], e[0], e[1]]), bias=np.full(4, -3.0), box=box, at=at,
+                 everyday=np.eye(4)[np.r_[2, np.full(len(find_place.EVERYDAY) - 1, 3)]])
+        meaning = {"the table": np.eye(4)[0], "a giraffe": np.eye(4)[2] * .1, "the lamp": np.eye(4)[1]}
+        f.text = lambda phrases: np.array([meaning[p] for p in phrases])
+        got = f.find("go to the table")
+        self.assertTrue(got["found"]); self.assertEqual(got["photos"], 3)
+        self.assertLess(np.abs(np.array(got["at"][:2]) - mid - [.1, 0]).max(), 0.1)
+        self.assertFalse(f.find("a giraffe")["found"])
+        self.assertFalse(f.find("the lamp")["found"], "one photo alone is not enough")
+
     def test_objects_become_free_bodies_that_rest_on_the_floor(self):
         import json
         folder = Path(self.tmp.name) / "objects"; folder.mkdir()
@@ -229,6 +290,7 @@ class SimMujocoTests(unittest.TestCase):
                             "--hull-threshold", "0.1", "--faces", "50000"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr[-1500:])
         self.check_player(scene)
+        self.check_walks(scene)
         m = mujoco.MjModel.from_xml_path(str(scene / "scene.xml")); d = mujoco.MjData(m)
         names = [mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, i) or "" for i in range(m.ngeom)]
         self.assertFalse([n for n in names if n.startswith("furn_") and n != "furniture_visual"], "the table must not also stay in the room")

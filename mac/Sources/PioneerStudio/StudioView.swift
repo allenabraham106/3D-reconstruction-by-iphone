@@ -8,6 +8,7 @@ struct StudioView: View {
     var picture = false
     @State private var copied = false
     @State private var choosing = false
+    @State private var place = ""
 
     var body: some View {
         HStack(spacing: 0) {
@@ -30,6 +31,7 @@ struct StudioView: View {
                     Button("Start it again") { studio.launch() }.buttonStyle(StudioButton(solid: true))
                 }
             }
+            if studio.physics.state == "open" { goTo }
             if let steps = studio.job.steps, studio.isWorking || studio.job.error != nil { progress(steps) }
             if !studio.isWorking, studio.job.error == nil, let done { finished(done) }
             if studio.scans.isEmpty, !studio.isWorking { firstSteps } else { scans }
@@ -110,6 +112,54 @@ struct StudioView: View {
         }
     }
 
+    private var robotName: String { studio.robot?.name ?? "Pioneer" }
+
+    /// Sends the robot to anything in the open physics room, in plain words.
+    private var goTo: some View {
+        Card {
+            Text("Send \(robotName) somewhere").font(.system(size: 17, weight: .semibold))
+            HStack(spacing: 10) {
+                Group {                                            // a live text field doesn't show in a picture
+                    if picture { Text(studio.physics.go?.name ?? "Go to…").frame(maxWidth: .infinity, alignment: .leading) }
+                    else { TextField("Go to…", text: $place).textFieldStyle(.plain).onSubmit(go) }
+                }
+                .font(.system(size: 14))
+                .padding(.horizontal, 16).frame(height: 38)
+                .background(Look.soft, in: Capsule())
+                Button("Go", action: go).buttonStyle(StudioButton(solid: true))
+                    .disabled(isFinding || (!picture && place.trimmingCharacters(in: .whitespaces).isEmpty))
+            }
+            if let going { Text(going.text).font(.callout).foregroundStyle(going.bad ? Look.bad : Look.ink2).fixedSize(horizontal: false, vertical: true) }
+            note("Or walk it yourself in the physics window: W A S D or the arrow keys walk, drag turns the view, scroll zooms, Backspace starts over.")
+        }
+    }
+
+    private var isFinding: Bool { ["looking", "finding"].contains(studio.physics.go?.state) }
+
+    private func go() {
+        let to = place.trimmingCharacters(in: .whitespaces)
+        guard !to.isEmpty, !isFinding else { return }
+        Task { await studio.go(to: to) }
+    }
+
+    /// How the walk is going, in words.
+    private var going: (text: String, bad: Bool)? {
+        guard let g = studio.physics.go else { return nil }
+        let name = (g.name ?? "that").replacingOccurrences(of: "^(go|walk) to ", with: "", options: [.regularExpression, .caseInsensitive])
+        switch g.state {
+        case "looking": return ("Looking through this scan's photos, first time only… \(Int((g.done ?? 0) * 100))%", false)
+        case "finding": return ("Finding \(name)…", false)
+        case "walking": return ("Walking to \(name).", false)
+        case "there": return ("\(robotName) is at \(name).", false)
+        case "near": return ("That's as close to \(name) as \(robotName) can get.", false)
+        case "not found": return ("Couldn't find \(name) in this scan.", true)
+        case "no way": return ("There's no way for \(robotName) to get to \(name).", true)
+        case "stuck": return ("Something is in the way of \(name).", true)
+        case "failed": return (g.error ?? "That didn't work.", true)
+        default: return nil
+        }
+    }
+
     /// How long the last job took, in words.
     private var done: String? {
         guard studio.job.state == "done", let a = studio.job.started, let b = studio.job.finished else { return nil }
@@ -161,9 +211,6 @@ struct StudioView: View {
             ForEach(studio.scans) { row($0) }
             if !studio.hasBrush {
                 note("Photo views need Brush. Download it from github.com/ArthurBrussee/brush/releases and leave it in Downloads.")
-            }
-            if studio.physics.state == "open" {
-                note("In the physics window: W A S D or the arrow keys walk \(studio.robot?.name ?? "Pioneer"), drag turns the view, scroll zooms, Backspace starts over.")
             }
             if let m = studio.physics.error { Text(m).font(.callout).foregroundStyle(Look.bad).textSelection(.enabled) }
             if let m = studio.message { Text(m).font(.callout).foregroundStyle(Look.bad) }

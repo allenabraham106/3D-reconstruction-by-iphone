@@ -577,6 +577,7 @@ out.write_bytes(("ply\\nformat binary_little_endian 1.0\\nelement vertex 500\\n"
         """The Physics button: makes the MuJoCo room once, opens it, and says why when something fails."""
         import shutil
         import urllib.error
+        import urllib.parse
         import urllib.request
         from unittest import mock
         from http.server import ThreadingHTTPServer
@@ -600,6 +601,14 @@ print("room.obj: 3 faces"); print("[x] [CoACD] [info] noise")
 o = Path(sys.argv[2]); o.mkdir(parents=True); (o / "scene.xml").touch(); (o / "footprint.npz").touch()
 """)
         (sim / "play.py").write_text('import sys, time; print("ready", flush=True); time.sleep(1); sys.exit("no screen")')
+        (sim / "find_place.py").write_text('''
+import json, sys
+print("looking 0.50", flush=True)
+for line in sys.stdin:
+    if "crash" in line: sys.exit("out of memory")
+    print("some library talking")
+    print(json.dumps({"found": "giraffe" not in line, "phrase": line.strip(), "at": [1, 2, 0.5]}), flush=True)
+''')
         link = server.RobotLink(root / "maps", "Pioneer", server.Camera(), None, root / "captures")
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(link))
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -638,6 +647,47 @@ o = Path(sys.argv[2]); o.mkdir(parents=True); (o / "scene.xml").touch(); (o / "f
                 until(lambda: link.window["state"] == "closed")
                 with self.assertRaises(urllib.error.HTTPError):
                     press("attic")
+
+                def go(to, **headers):
+                    url = f"http://127.0.0.1:{httpd.server_address[1]}/goto?to={urllib.parse.quote(to)}"
+                    try:
+                        return urllib.request.urlopen(urllib.request.Request(url, method="POST", headers=headers)).status
+                    except urllib.error.HTTPError as e:
+                        return e.code
+                studio = {"X-Pioneer-Studio": "1"}
+                self.assertEqual(go("the sink"), 403)
+                self.assertEqual(go("the sink", **studio), 409, "no room open")
+                (sim / "play.py").write_text('''
+import json, sys
+print("ready", flush=True)
+for line in sys.stdin:
+    o = json.loads(line)
+    if o["name"] == "the door": break
+    print("go " + json.dumps({"state": "there", "name": o["name"] + str(o["go"])}), flush=True)
+''')
+                press()
+                until(lambda: link.window["state"] == "open")
+                self.assertEqual(go("  ", **studio), 400)
+
+                def went(to, state):
+                    until(lambda: not link.going.locked())
+                    self.assertEqual(go(to, **studio), 200)
+                    until(lambda: link.window.get("go", {}).get("state") == state and to in link.window["go"]["name"])
+                    return link.window["go"]
+                self.assertEqual(went("the sink", "there")["name"], "the sink[1, 2, 0.5]")
+                finder = link.places.process
+                went("a giraffe", "not found")
+                went("the red couch", "there")
+                self.assertIs(link.places.process, finder, "stays ready between phrases")
+                self.assertIn("out of memory", went("crash", "failed")["error"])
+                went("the lamp", "there")                      # and comes back after a crash
+                finder = link.places.process
+                until(lambda: not link.going.locked())
+                go("the door", **studio)
+                until(lambda: link.window["state"] == "closed")
+                self.assertIsNotNone(finder.poll(), "the finder closes with the window")
+                self.assertNotIn("error", link.window)
+                self.assertEqual(link.children, [])
         finally:
             httpd.shutdown()
             httpd.server_close()

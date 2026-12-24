@@ -88,6 +88,23 @@ Pioneer Studio's **Physics** button runs all of this (`robot_link/physics.py`). 
 that slides with limited force (`--force`, 450 N), with friction 0.4 under the furniture. Bits of furniture the segmentation left in
 the room are taken out of the collision when they sit inside an object's outline, or they would pin it in place.
 
+### Send it somewhere
+
+```bash
+python $S/find_place.py out/<scan> "the treadmill" "a giraffe"            # where is it? {"found": true, "at": [1.11, 3.58, 0.12], ...}
+python $S/play.py $O/scene_objects --film go.mp4 --go 1.11 3.58 0.12      # a clip of Pioneer walking there
+```
+
+`find_place.py` keeps YOLOE's description of 80 regions in each of about 150 photos and compares them with the phrase, so any words
+work. Regions that agree on a spot in 3D vote for it; it needs a match above 0.2 and four photos that agree, or the answer is "not found".
+`walk_to.py` plans on the scan's floor and the physics shapes where they are now, 29 cm clear of things at least. Pioneer Studio's
+**Go to…** box joins the two: the viewer takes places on stdin with `--orders`.
+
+On the basement scan it found 17 of 20 things that are there ("the tv" went to a computer monitor; "the wine bottles" and "the pool
+table" came back as not found) and turned down all 12 that aren't. On an apartment scan the rules weren't tuned on, it found all five
+(couch, chair, fridge, door, trash can) but took the kitchen counter for a desk, and answered 2 of 14 things that aren't there with
+something else ("the red toolbox", "the whiteboard").
+
 ## 5. Walk a camera or a humanoid around
 
 ```bash
@@ -127,6 +144,7 @@ so the script adds 90 degrees to make yaw 0 face +x. It stays off the scan's obs
 | `scene_info.py` | a scene's centre, size and an inside-the-room test (from `footprint.npz`) |
 | `check_scene.py`, `render_preview.py`, `view_scene.py` | physics check, preview renders, 3D viewer |
 | `play.py` | Pioneer under your keys (W A S D), pushing furniture |
+| `find_place.py`, `walk_to.py` | where "the treadmill" is in a scan, and the way there |
 | `walk_camera.py`, `place_humanoid.py` | the camera walker and the humanoid placer |
 
 ## Known limits

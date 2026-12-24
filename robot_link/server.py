@@ -374,6 +374,9 @@ class RobotLink:
         self.children: list[subprocess.Popen] = []
         self.robots = Robots(self.maps_root / "_robots")
         self.window: dict = {"state": "closed"}      # the physics room on this computer's screen
+        self.viewer: subprocess.Popen | None = None
+        self.places = None                           # finds what "go to ..." means in the open room
+        self.going = threading.Lock()                # one phrase at a time
         ready = self.available_maps()
         if ready:
             self.activate(ready[0])
@@ -760,10 +763,16 @@ class RobotLink:
         def run():
             tail, code, opened = "", 1, False
             try:
-                p = subprocess.Popen(physics.viewer_command(self.maps_root / name, self.robot_model), cwd=ROOT, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, text=True, errors="replace")
+                p = subprocess.Popen(physics.viewer_command(self.maps_root / name, self.robot_model), cwd=ROOT, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
                 self.children.append(p)
+                self.viewer = p
                 for line in p.stdout:
+                    if line.startswith("go {"):              # how the walk is going
+                        with self.lock:
+                            if self.window.get("go", {}).get("state") not in ("looking", "finding"):       # a newer phrase is being looked up
+                                self.window = {**self.window, "go": json.loads(line[3:])}
+                        continue
                     sys.stdout.write(line)
                     tail = line.strip() or tail
                     if tail == "ready":
@@ -772,9 +781,56 @@ class RobotLink:
                 p.stdout.close()
                 code = p.wait()
                 self.children.remove(p)
+                p.stdin.close()
             except (OSError, RuntimeError) as e:
                 tail = str(e)
+            with self.lock:
+                self.viewer, places, self.places = None, self.places, None
+            if places:
+                self.children.remove(places.process)
+                places.close()
             self.window = {"state": "closed", **({"map": name, "error": f"The physics window closed: {tail}"} if code > 0 or (code and not opened) else {})}
+        threading.Thread(target=run, daemon=True).start()
+
+    def go_to(self, phrase: str) -> None:
+        """Sends the robot in the open physics room to whatever the phrase means. `window["go"]` says how that goes:
+        looking (through the photos, once per map, with "done"), finding, walking, there, near, stuck, no way, not found, failed."""
+        from . import physics
+        if not self.going.acquire(blocking=False):
+            raise RuntimeError("still finding the last one")
+
+        def tell(viewer, **go):
+            with self.lock:
+                if self.viewer is viewer:                            # not once that window is gone
+                    self.window = {**self.window, "go": go}
+
+        def run():
+            viewer = self.viewer
+            try:
+                tell(viewer, state="finding", name=phrase)
+                with self.lock:
+                    if self.viewer is None or viewer is not self.viewer:
+                        return
+                    if self.places is None:
+                        self.places = physics.Places(self.maps_root / self.window["map"])
+                        self.children.append(self.places.process)
+                    places = self.places
+                places.on_look = lambda done: tell(viewer, state="looking", name=phrase, done=done)
+                got = places.find(phrase)
+                if not got["found"]:
+                    return tell(viewer, state="not found", name=got["phrase"])
+                tell(viewer, state="walking", name=got["phrase"])
+                viewer.stdin.write(json.dumps({"go": got["at"], "name": got["phrase"]}) + "\n")
+                viewer.stdin.flush()
+            except (OSError, RuntimeError, ValueError) as e:
+                with self.lock:
+                    if self.viewer is viewer and self.places:        # start afresh next time
+                        self.children.remove(self.places.process)
+                        self.places.close()
+                        self.places = None
+                tell(viewer, state="failed", name=phrase, error=str(e))
+            finally:
+                self.going.release()
         threading.Thread(target=run, daemon=True).start()
 
     def scans(self) -> list[dict]:
@@ -968,6 +1024,19 @@ def make_handler(link: RobotLink):
                     else:
                         link.add_physics(name)
                     return self._json(200, {"ok": True, "map": name})
+                if u.path == "/goto":                        # "the treadmill": walk there in the open physics room
+                    if not self._from_studio():
+                        return self._json(403, {"ok": False, "reason": "only from Pioneer Studio on this computer"})
+                    phrase = " ".join(q.get("to", [""])[0].split())[:200]
+                    if not phrase:
+                        return self._json(400, {"ok": False, "reason": "Go where? Type something that's in the room."})
+                    if link.window["state"] != "open":
+                        return self._json(409, {"ok": False, "reason": "Open the physics room first."})
+                    try:
+                        link.go_to(phrase)
+                    except RuntimeError:
+                        return self._json(409, {"ok": False, "reason": "Still finding the last one."})
+                    return self._json(200, {"ok": True, "to": phrase})
                 if u.path == "/localize":
                     source = q.get("source", ["robot"])[0]
                     body = self._body()

@@ -2,9 +2,12 @@
 
     mjpython play.py <scene_dir>                       # WASD or the arrow keys walk and turn, Q and E step sideways
     python   play.py <scene_dir> --film push.mp4       # no window: Pioneer walks up to something heavy and pushes it
+    python   play.py <scene_dir> --film go.mp4 --go 1.1 3.6 0.1      # no window: it walks to that point (find_place.py knows them)
 
 scene_dir comes from build_snapped_scene.py; only objects made with --objects can move. In the window, drag turns the view,
 scroll zooms, Backspace starts over, and double-clicking an object then Ctrl + right-dragging pulls it.
+With --orders, lines like {"go": [1.1, 3.6, 0.1], "name": "the treadmill"} on stdin send Pioneer there on its own (walk_to.py);
+it answers with lines like go {"state": "there", "name": "the treadmill"}. Any walking key takes over.
 
 Pioneer is the phone app's model (--robot: any .robot file from tools/urdf_to_app_model.py). It is a 60 kg body that slides
 over the floor with limited force (--force, newtons): walls stop it, light things move, heavy things move slowly. The legs and
@@ -14,8 +17,10 @@ import argparse
 import json
 import math
 import os
+import queue
 import struct
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -25,6 +30,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from walk_camera import inflate, key_poller, load_free_map  # noqa: E402
 from scene_info import scene_info  # noqa: E402
+from walk_to import Guide  # noqa: E402
 
 ROBOT = Path(__file__).resolve().parents[2] / "ios" / "PhoneScan" / "Pioneer.robot"
 STRIDE = 0.55                    # metres per step, as in the app
@@ -223,7 +229,8 @@ class Game:
     def __init__(self, D, robot=ROBOT, force=450.0, at=None):
         D = str(D).rstrip("/")
         m = mujoco.MjModel.from_xml_path(f"{D}/scene.xml"); d = mujoco.MjData(m); mujoco.mj_forward(m, d)
-        x, y, yaw = at or start(m, d, D, os.path.normpath(os.path.join(D, "..", "..", "robot")))
+        maps = os.path.normpath(os.path.join(D, "..", "..", "robot"))
+        x, y, yaw = at or start(m, d, D, maps)
         drop, things = slivers(m, d), set(movable(m).values())
         spec = mujoco.MjSpec.from_file(f"{D}/scene.xml")
         for g in list(spec.worldbody.geoms):
@@ -253,6 +260,7 @@ class Game:
         self.free = movable(self.m)
         self.pushing = False
         self.body.pose(self.m, 0, False, 1 / 60); mujoco.mj_forward(self.m, self.d)
+        self.guide = Guide(self, D, maps)
 
     @property
     def at(self):
@@ -364,8 +372,28 @@ class Walls:
             self.m.geom_rgba[self.ids, 3] = np.where(near, 0.0, 0.5)
 
 
-def play(g, seconds=0, held=None):
+def listen(stream):
+    """Orders arriving on a stream, one JSON object a line, without waiting for them."""
+    got = queue.Queue()
+
+    def run():
+        for line in stream:
+            try:
+                o = json.loads(line)
+                if "go" in o:
+                    o["go"] = [float(v) for v in o["go"]]
+                    if len(o["go"]) != 3 or not np.isfinite(o["go"]).all():
+                        continue
+                got.put(o)
+            except (ValueError, TypeError):
+                pass
+    threading.Thread(target=run, daemon=True).start()
+    return got
+
+
+def play(g, seconds=0, held=None, orders=None):
     import mujoco.viewer
+    guide, told = g.guide, "idle"
     keys, walls = Keys(held or key_poller()), Walls(g.m)
     free_letters()
     with mujoco.viewer.launch_passive(g.m, g.d, key_callback=keys.released, show_left_ui=False, show_right_ui=False) as v:
@@ -382,8 +410,22 @@ def play(g, seconds=0, held=None):
         while v.is_running() and (not seconds or time.time() - t0 < seconds):
             now = time.time(); dt = min(0.05, max(1 / 120, now - last)); last = now
             fwd, side, turn = keys.way()
+            while orders and not orders.empty():
+                o = orders.get()
+                guide.to(o["go"], str(o.get("name", ""))) if "go" in o else guide.stop()
+                told = None                                      # say so even if it's the same word again
+            if fwd or side or turn:
+                guide.stop()
+            elif guide.state == "walking":
+                with v.lock():
+                    fwd, side, turn = guide.way(dt)
+            if guide.state != told:
+                told = guide.state
+                print("go " + json.dumps({"state": told, "name": guide.name}), flush=True)
             with v.lock():
                 g.step(fwd, side, turn, dt)
+                v.user_scn.ngeom = 0
+                guide.draw(v.user_scn)
                 if fwd or side or turn:                          # follows Pioneer; the angle stays yours
                     v.cam.lookat[:2] += (np.array(g.at[:2]) - v.cam.lookat[:2]) * (1 - math.exp(-dt / 0.25))
                 walls.update(g.d, g.at[:2], v.cam.azimuth)
@@ -394,21 +436,24 @@ def play(g, seconds=0, held=None):
             time.sleep(max(0, 1 / 60 - (time.time() - now)))
 
 
-def film(g, path, seconds, fps=30):
+def film(g, path, seconds, fps=30, go=None):
     import cv2
     r = mujoco.Renderer(g.m, 720, 1280, max_geom=20000)
     opt = mujoco.MjvOption(); options(opt)
     out = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (1280, 720))
     cam = mujoco.MjvCamera(); cam.distance = 4.2; cam.elevation = -28; cam.azimuth = clear_view(g)
     walls = Walls(g.m)
+    if go:
+        g.guide.to(go)
     for _ in range(int(seconds * fps)):
-        g.step(0.7, 0, 0, 1 / fps)
+        g.step(*(g.guide.way(1 / fps) if go else (0.7, 0, 0)), 1 / fps)
         cam.lookat[:] = [*g.at[:2], 0.8]
         walls.update(g.d, g.at[:2], cam.azimuth)
         r.update_scene(g.d, camera=cam, scene_option=opt)
+        g.guide.draw(r.scene)
         out.write(r.render()[..., ::-1])
     out.release()
-    print(f"wrote {path}")
+    print(f"wrote {path}" + (f" ({g.guide.state})" if go else ""))
 
 
 def main():
@@ -416,14 +461,16 @@ def main():
     ap.add_argument("scene_dir"); ap.add_argument("--robot", type=Path, default=ROBOT)
     ap.add_argument("--force", type=float, default=450.0, help="hardest it can push (N)")
     ap.add_argument("--at", nargs=3, type=float, metavar=("X", "Y", "YAW"), help="start here (metres, degrees)")
+    ap.add_argument("--go", nargs=3, type=float, metavar=("X", "Y", "Z"), help="with --film: walk to this point")
+    ap.add_argument("--orders", action="store_true", help="take places to go to from stdin")
     ap.add_argument("--film", type=Path); ap.add_argument("--seconds", type=float, default=0)
     a = ap.parse_args()
     g = Game(a.scene_dir, a.robot, a.force, (a.at[0], a.at[1], math.radians(a.at[2])) if a.at else None)
     print(f"{len(g.free)} things to push; Pioneer at ({g.at[0]:.2f}, {g.at[1]:.2f})", flush=True)
     if a.film:
-        film(g, a.film, a.seconds or 6)
+        film(g, a.film, a.seconds or (15 if a.go else 6), go=a.go)
     else:
-        play(g, a.seconds)
+        play(g, a.seconds, orders=listen(sys.stdin) if a.orders else None)
 
 
 if __name__ == "__main__":
