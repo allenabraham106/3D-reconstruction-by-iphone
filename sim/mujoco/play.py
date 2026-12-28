@@ -292,7 +292,7 @@ HELP = ("Walk\nTurn\nStep sideways\nLook around\nStart over", "W S or up down\nA
 
 
 class Keys:
-    """Which way the held keys push. Without key-hold (not a Mac, or macOS won't tell), each key release is one short step."""
+    """Which way the held keys push. Without key-hold (not Mac or Windows, or macOS won't tell), each key release is one short step."""
     def __init__(self, held):
         self.held, self.works, self.until, self.nudge = held, False, 0.0, np.zeros(3)
 

@@ -172,11 +172,28 @@ class Walker:
         mujoco.mj_step(self.m, self.d)
 
 
+# macOS key code -> Windows virtual key: up, down, left, right, comma, period, W, S, A, D, Q, E
+WINDOWS_KEYS = {126: 0x26, 125: 0x28, 123: 0x25, 124: 0x27, 43: 0xBC, 47: 0xBE,
+                13: 0x57, 1: 0x53, 0: 0x41, 2: 0x44, 12: 0x51, 14: 0x45}
+
+
 def key_poller():
-    """Real 'is this key held right now' on macOS (CoreGraphics via ctypes, nothing to install); None elsewhere.
-    The viewer's own key callback only fires on key release, so holding a key can't be seen through it."""
+    """Real 'is this key held right now' on macOS (CoreGraphics) and Windows (user32), via ctypes, nothing to install; None
+    elsewhere. The viewer's own key callback only fires on key release, so holding a key can't be seen through it.
+    Takes macOS key codes on both."""
     try:
         import ctypes
+        if sys.platform == "win32":
+            user = ctypes.windll.user32
+
+            def held(code):
+                owner = ctypes.c_ulong()
+                user.GetWindowThreadProcessId(ctypes.c_void_p(user.GetForegroundWindow()), ctypes.byref(owner))
+                # only while our window is in front, so typing elsewhere doesn't walk the robot
+                return owner.value == os.getpid() and bool(user.GetAsyncKeyState(WINDOWS_KEYS.get(code, 0)) & 0x8000)
+
+            user.GetForegroundWindow.restype = ctypes.c_void_p
+            return held
         cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
         cg.CGEventSourceKeyState.restype = ctypes.c_bool; cg.CGEventSourceKeyState.argtypes = [ctypes.c_int32, ctypes.c_uint16]
         return lambda code: bool(cg.CGEventSourceKeyState(1, code))
