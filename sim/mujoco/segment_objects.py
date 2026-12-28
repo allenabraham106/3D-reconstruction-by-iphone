@@ -28,7 +28,7 @@ import numpy as np
 CLASSES = ("couch:60,armchair:30,coffee table:20,side table:10,lamp:3,foosball table:40,treadmill:50,potted plant:8,pillow:0.6,"
            "floor cushion:1.5,chair:7,stool:4,exercise bike:35,office chair:12,desk:30,dining table:35,bed:60,toy:0.5,box:2,"
            "bookshelf:40,storage shelf:20,"
-           "tv,tv stand:25,kitchen counter,wine rack,cabinet,rug,stairs,door,window,refrigerator,sink")
+           "tv,tv stand:25,kitchen counter,wine rack,cabinet,rug,stairs,door,window,refrigerator,sink,washing machine,dryer")
 ALIKE = [{"coffee table", "side table", "desk", "dining table", "tv stand"}, {"pillow", "floor cushion"},
          {"couch", "armchair"}, {"chair", "office chair", "stool"}, {"bookshelf", "storage shelf", "cabinet"}]   # names the detector mixes up
 LOOSE = {"pillow", "lamp", "toy", "box", "potted plant"}          # may rest on other things; the rest stands on the floor

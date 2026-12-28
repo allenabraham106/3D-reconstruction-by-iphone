@@ -220,7 +220,7 @@ def start(m, d, D, robot_dir):
 
 
 class Game:
-    def __init__(self, D, robot=ROBOT, force=450.0, at=None):
+    def __init__(self, D, robot=ROBOT, force=150.0, at=None):
         D = str(D).rstrip("/")
         m = mujoco.MjModel.from_xml_path(f"{D}/scene.xml"); d = mujoco.MjData(m); mujoco.mj_forward(m, d)
         x, y, yaw = at or start(m, d, D, os.path.normpath(os.path.join(D, "..", "..", "robot")))
@@ -234,7 +234,7 @@ class Game:
         for b in spec.bodies:
             if b.name in things:
                 for g in b.geoms:
-                    g.friction = [0.4, 0.005, 0.0001]; g.priority = 1      # feet on carpet or wood, not rubber
+                    g.priority = 1       # against the floor, use the object's own friction (materials.py)
         self.body = Body(robot)
         k = self.body.scale                                     # a taller robot is wider, heavier and reaches higher
         base = spec.worldbody.add_body(name="pioneer", pos=[x, y, 0], quat=quat([0, 0, 1], yaw), gravcomp=1)
@@ -415,7 +415,7 @@ def film(g, path, seconds, fps=30):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("scene_dir"); ap.add_argument("--robot", type=Path, default=ROBOT)
-    ap.add_argument("--force", type=float, default=450.0, help="hardest it can push (N)")
+    ap.add_argument("--force", type=float, default=150.0, help="hardest it can push (N)")
     ap.add_argument("--at", nargs=3, type=float, metavar=("X", "Y", "YAW"), help="start here (metres, degrees)")
     ap.add_argument("--film", type=Path); ap.add_argument("--seconds", type=float, default=0)
     a = ap.parse_args()
