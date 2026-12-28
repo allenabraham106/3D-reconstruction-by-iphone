@@ -315,7 +315,8 @@ def free_letters():
     import ctypes
     try:
         folder = Path(mujoco.__file__).parent
-        lib = ctypes.CDLL(str(next(f for f in sorted(folder.rglob("libmujoco*")) if f.is_file() and f.suffix != ".a")))
+        found = sorted(folder.rglob("libmujoco*")) + [folder / "mujoco.dll"]      # the second is its name on Windows
+        lib = ctypes.CDLL(str(next(f for f in found if f.is_file() and f.suffix != ".a")))
         for name, n in (("mjVISSTRING", int(mujoco.mjtVisFlag.mjNVISFLAG)), ("mjRNDSTRING", int(mujoco.mjtRndFlag.mjNRNDFLAG))):
             table = (ctypes.c_char_p * 3 * n).in_dll(lib, name)      # name, on by default, shortcut
             if any(len(row[2] or b"") > 1 or row[1] not in (b"0", b"1") for row in table):
