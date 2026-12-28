@@ -347,6 +347,9 @@ Still to do: test on the D455 (its left IR camera is greyscale and has a differe
 
 ## Simulation: the scan in MuJoCo (`sim/mujoco/`)
 
+To turn a room video into a simulation with agent-built furniture, run `make_room.py`: see
+[Video to room with agent-built furniture](sim/mujoco/README.md#video-to-room-with-agent-built-furniture).
+
 Turns a scan into a MuJoCo room a robot can be dropped into: straight walls, a flat floor, the scan as the visual mesh and convex pieces for collision. Optionally, an open-vocabulary detector (YOLOE) finds the furniture in the video frames and each object becomes its **own body** with its own shape and weight, so it can be pushed or picked up.
 
 ```bash

@@ -1,0 +1,2 @@
+WARNING Mon Dec 28 10:14:49 2026: 8 trees were marked as sleep='init' but only 6 could be slept. Body 'chair_3' (id=4) is the root of the first tree that could not be slept.
+

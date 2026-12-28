@@ -11,6 +11,15 @@ phone video ──► run.py ──► build_snapped_scene.py ──► view / c
 
 ## Video to room with agent-built furniture
 
+Install first, from the repo root (video input also needs `ffmpeg` on PATH):
+
+```bash
+pip install -r requirements.txt -r sim/mujoco/requirements.txt
+pip install ultralytics open3d      # finding the objects and briefing the agent; ultralytics is AGPL-3.0
+```
+
+Then:
+
 ```bash
 python make_room.py <video or out/<scan>>          # reconstruct, find objects, walls and wall textures, brief the agent
 #   then point a coding agent at out/<scan>/room_furniture/START_HERE.md
