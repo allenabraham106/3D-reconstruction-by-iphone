@@ -23,6 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SIM = ROOT / "sim" / "mujoco"
 CACHE = Path.home() / ".cache" / "pioneer"
+PUSH = 600                                      # N: enough to move a couch (play.py's own 150 N is not)
 STEPS = [("setup", "Getting MuJoCo (first time only)"), ("objects", "Finding the furniture"), ("room", "Building the physics room")]
 NEEDS = ("mujoco", "coacd", "trimesh", "fast_simplification", "skimage", "open3d", "torch", "torchvision", "ultralytics", "clip")
 # --no-deps: ultralytics asks for opencv-python, which fights with the opencv-python-headless used here
@@ -104,7 +105,7 @@ def viewer_command(out_dir: Path, robot: Path | None = None) -> list[str]:
         if not python.exists():
             raise RuntimeError("MuJoCo's mjpython is missing next to this Python: run python -m robot_link.physics --setup")
     return [str(python), str(SIM / "play.py"), str(scene_dir(out_dir).resolve()),
-            "--orders", *(["--robot", str(Path(robot).resolve())] if robot else [])]
+            "--orders", "--force", str(PUSH), *(["--robot", str(Path(robot).resolve())] if robot else [])]
 
 
 class Places:

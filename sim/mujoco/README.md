@@ -114,7 +114,7 @@ python   $S/play.py $O/scene_objects --film push.mp4     # no window: a clip of 
 ```
 
 Pioneer Studio's **Physics** button runs all of this (`robot_link/physics.py`). Pioneer is the phone app's model on a 60 kg body
-that slides with limited force (`--force`, 150 N), with each piece of furniture's own weight and friction (`materials.py`). Bits of furniture the segmentation left in
+that slides with limited force (`--force`, 150 N; Studio uses 600 N so couches move), with each piece of furniture's own weight and friction (`materials.py`). Bits of furniture the segmentation left in
 the room are taken out of the collision when they sit inside an object's outline, or they would pin it in place.
 
 ### Send it somewhere
