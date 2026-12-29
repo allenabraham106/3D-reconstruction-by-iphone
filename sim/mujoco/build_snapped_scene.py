@@ -32,6 +32,10 @@ import scipy.ndimage as ndi
 import trimesh
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from materials import friction_of, mass_of
+from shapes import apply_shape
+from library import apply_library
+from texture import write_photo_obj
 from scene_utils import clean_mesh, decimate, disk, read_map, write_textured_obj  # noqa: E402
 
 
@@ -56,6 +60,62 @@ def footprint(free, occ, res, close, reach):
     return env[pad:-pad, pad:-pad]
 
 
+def square_walls(P, short=0.25, off=25.0):
+    """Most rooms have square corners, and a traced outline wobbles around them (windows and glass especially). If most of the
+    outline already agrees on one direction, returns it rebuilt from walls along and across it, without jogs under `short` m."""
+    E = np.roll(P, -1, axis=0) - P; L = np.linalg.norm(E, axis=1); ang = np.arctan2(E[:, 1], E[:, 0])
+    theta = np.angle(np.sum(L ** 2 * np.exp(4j * ang))) / 4                  # long walls say the most about the direction
+    miss = np.degrees(np.abs((ang - theta + np.pi / 4) % (np.pi / 2) - np.pi / 4))
+    if L[miss < off].sum() < 0.7 * L.sum():
+        return P                                                             # not a square-cornered room: leave it alone
+    R = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
+    Q = P @ R; E = np.roll(Q, -1, axis=0) - Q
+    # one run per edge that follows the grid: [axis it runs along, offset across it, length, where it starts, where it ends].
+    # Short slanted edges are only the trace going from one wall to the next, so they get no say in where either wall is.
+    runs = []
+    for k, e in enumerate(E):
+        if miss[k] >= off and L[k] < 0.8:
+            continue
+        ax = int(abs(e[1]) > abs(e[0])); p0, p1 = Q[k], Q[(k + 1) % len(Q)]
+        runs.append([ax, (p0[1 - ax] + p1[1 - ax]) / 2, max(abs(e[ax]), 1e-3), p0[ax], p1[ax]])
+
+    def merge(runs):
+        """Joins neighbouring runs of one wall. Parallel walls `short` or more apart are a real step (a closet front)."""
+        k = 0
+        while len(runs) > 1 and k < len(runs):
+            a, b = runs[k], runs[(k + 1) % len(runs)]
+            if a[0] == b[0] and abs(a[1] - b[1]) < short:
+                a[1] = (a[1] * a[2] + b[1] * b[2]) / (a[2] + b[2]); a[2] += b[2]; a[4] = b[4]
+                del runs[(k + 1) % len(runs)]
+                k = 0
+            else:
+                k += 1
+        return runs
+
+    merge(runs)
+    while len(runs) > 4:                                                     # stubs that are not holding a step
+        k = min(range(len(runs)), key=lambda i: runs[i][2])
+        if runs[k][2] >= short:
+            break
+        del runs[k]
+        merge(runs)
+    stepped = []
+    for k, a in enumerate(runs):                                             # put a short cross wall at every step
+        b = runs[(k + 1) % len(runs)]
+        stepped.append(a)
+        if a[0] == b[0]:
+            at = (a[4] + b[3]) / 2
+            stepped.append([1 - a[0], at, abs(a[1] - b[1]), a[1], b[1]])
+    runs = stepped
+    if len(runs) < 4:
+        return P
+    V = np.zeros((len(runs), 2))
+    for k, b in enumerate(runs):
+        a = runs[k - 1]
+        V[k, 1 - a[0]] = a[1]; V[k, 1 - b[0]] = b[1]
+    return V @ R.T
+
+
 def snapped_polygons(env, org2, res, pts_xy, eps_m=0.15, win=(-0.45, 0.25)):
     """Straight-edged outline of the footprint, edges moved onto the scan's wall points. Returns (list of Nx2 polygons, report)."""
     img = np.pad(env, 1).T.astype(np.uint8)                              # rows iy, cols ix
@@ -68,6 +128,7 @@ def snapped_polygons(env, org2, res, pts_xy, eps_m=0.15, win=(-0.45, 0.25)):
         P = org2 + (ap + 0.5) * res                                      # world metres
         # outward normals: test which side of each edge is outside the footprint
         N = len(P); E = np.roll(P, -1, axis=0) - P; L = np.linalg.norm(E, axis=1)
+        P = square_walls(P[L > 1e-6]); E = np.roll(P, -1, axis=0) - P; L = np.linalg.norm(E, axis=1)
         keep = L > 1e-6; P = P[keep]; N = len(P); E = np.roll(P, -1, axis=0) - P; L = np.linalg.norm(E, axis=1)
         D = E / L[:, None]; nrm = np.column_stack([D[:, 1], -D[:, 0]])
         mid = P + E / 2
@@ -311,6 +372,7 @@ def main():
     ap.add_argument("--min-z", type=float, default=0.15, help="ignore scan voxels below this height (floor noise, rugs, cables) in the collision")
     ap.add_argument("--max-z", type=float, default=2.0, help="drop scan geometry above this height in the scaled scene (ceiling beams, lights, fragments)")
     ap.add_argument("--hull-threshold", type=float, default=0.04, help="CoACD concavity threshold (lower = more, tighter hulls)")
+    ap.add_argument("--no-paint", action="store_true", help="keep the raw scan on the walls and floor instead of textures from the video")
     ap.add_argument("--objects", type=Path, help="folder from segment_objects.py: make its movable objects separate bodies")
     a = ap.parse_args()
     out = a.out_dir; out.mkdir(parents=True, exist_ok=True); (out / "hulls").mkdir(exist_ok=True)
@@ -446,11 +508,22 @@ def main():
         from scipy.spatial import cKDTree
         ok &= cKDTree(objp).query(cv_, distance_upper_bound=0.08)[0] > 0.08  # the objects bring their own collision
     idx = idx[ok]
+    cams = a.robot_dir / "cameras_metric.json"
+    walk = np.array([c["C"][:2] for c in json.loads(cams.read_text())]) if cams.exists() else []
+    if len(idx) and len(walk) > 1:                     # whoever filmed walked here, so it is free: keeps doorways open
+        from scipy.spatial import cKDTree
+        path = np.concatenate([np.linspace(p, q, 1 + int(np.linalg.norm(q - p) / 0.05)) for p, q in zip(walk[:-1], walk[1:])
+                               if np.linalg.norm(q - p) < 1.0])                     # not across a jump in the camera track
+        away = cKDTree(path).query((org + (idx + 0.5) * vs)[:, :2])[0] * s > 0.3     # Pioneer is 0.24 m from centre to side
+        print(f"walked path: cleared {int((~away).sum()):,} furniture voxels within 0.3 m of it")
+        idx = idx[away]
     pieces, ng = [], 0
     if len(idx):
         G = np.zeros(idx.max(0) + 1, bool); G[tuple(idx.T)] = True
         pieces, ng = convex_pieces(G, org, vs, a.hull_threshold)
     print(f"collision: {len(pieces)} convex pieces from {ng} furniture groups")
+    if a.objects:                                                            # hand- or agent-made shapes replace scanned ones
+        bodies = [apply_library(apply_shape(b, a.objects), a.objects) for b in bodies]
     if bodies:                                                               # nothing may start inside something else: walls stay,
         box = trimesh.creation.box                                           # then small objects, then big ones, the room gives way last
         solids = []
@@ -473,7 +546,8 @@ def main():
     for b in bodies:
         n = b["info"]["name"]; (out / "objects").mkdir(exist_ok=True)
         ov, of, oc = decimate(b["v"], b["f"], grade(np.clip(b["col"], 0, 255).astype(np.uint8)).astype(float), 60000)
-        write_textured_obj(out / "objects" / f"{n}.obj", out / "objects" / f"{n}.png", ov, of, oc)
+        if b.get("library") or not (a.objects and write_photo_obj(b, a.objects, a.robot_dir, out / "objects", grade)):   # photos on the shape's faces
+            write_textured_obj(out / "objects" / f"{n}.obj", out / "objects" / f"{n}.png", ov, of, oc)
         for i, (q, g) in enumerate(b["pieces"]):
             trimesh.Trimesh(q, g).export(out / "objects" / f"{n}_hull_{i}.obj")
         b["pose"] = (b["center"] * s, np.array([1.0, 0, 0, 0]))
@@ -510,8 +584,8 @@ def main():
         X = [f'    <body name="{n}" pos="{pos[0]:.4f} {pos[1]:.4f} {pos[2]:.4f}" quat="{quat[0]:.6f} {quat[1]:.6f} {quat[2]:.6f} {quat[3]:.6f}"{' sleep="init"' if asleep else ''}>',
              f'      <freejoint name="{n}_free"/>']
         X.append(f'      <geom name="{n}_visual" type="mesh" mesh="{n}" material="{n}_mat" contype="0" conaffinity="0" group="2" mass="0"/>')
-        X += [f'      <geom name="{n}_col_{i}" type="mesh" mesh="{n}_hull_{i}" group="3" rgba="0.2 0.6 0.9 0.0" friction="0.8 0.01 0.001" '
-              f'mass="{b["info"]["mass"] * w:.5f}"/>' for i, w in enumerate(vol / vol.sum())]
+        X += [f'      <geom name="{n}_col_{i}" type="mesh" mesh="{n}_hull_{i}" group="3" rgba="0.2 0.6 0.9 0.0" friction="{friction_of(b["info"])} 0.01 0.001" '
+              f'mass="{mass_of(b["info"]) * w:.5f}"/>' for i, w in enumerate(vol / vol.sum())]
         return X + ['    </body>']
 
     def write(asleep=False):
@@ -528,11 +602,14 @@ def main():
             ok = moved < 0.10 and tilt < 10                                  # else (a leaning pillow slides down): start as scanned
             if ok:
                 b["pose"] = (pos, quat)
-            print(f"  {n:<18} {b['info']['mass']:5.1f} kg  {len(b['pieces']):2d} pieces  "
+            print(f"  {n:<18} {mass_of(b['info']):5.1f} kg  friction {friction_of(b['info']):.1f}  {len(b['pieces']):2d} pieces  "
                   + (f"rests {moved * 100:.1f} cm from the scan" if ok else f"starts as scanned (would move {moved * 100:.0f} cm, tilt {tilt:.0f} deg)"))
         write(asleep=True)
     np.savez(out / "footprint.npz", env=pmask, origin=org2 * s, res=res * s)   # metres in the scaled scene
     print(f"wrote {out/'scene.xml'}")
+    if not a.no_paint and a.scale == 1.0 and (a.robot_dir / "cameras_metric.json").exists() and (a.robot_dir.parent / "frames").is_dir():
+        from paint_walls import paint_scene                                  # imports this module, so not at the top
+        paint_scene(out, a.robot_dir)
 
 
 if __name__ == "__main__":

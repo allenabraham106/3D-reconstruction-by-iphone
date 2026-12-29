@@ -226,7 +226,7 @@ def start(m, d, D, robot_dir):
 
 
 class Game:
-    def __init__(self, D, robot=ROBOT, force=450.0, at=None):
+    def __init__(self, D, robot=ROBOT, force=150.0, at=None):
         D = str(D).rstrip("/")
         m = mujoco.MjModel.from_xml_path(f"{D}/scene.xml"); d = mujoco.MjData(m); mujoco.mj_forward(m, d)
         maps = os.path.normpath(os.path.join(D, "..", "..", "robot"))
@@ -241,7 +241,7 @@ class Game:
         for b in spec.bodies:
             if b.name in things:
                 for g in b.geoms:
-                    g.friction = [0.4, 0.005, 0.0001]; g.priority = 1      # feet on carpet or wood, not rubber
+                    g.priority = 1       # against the floor, use the object's own friction (materials.py)
         self.body = Body(robot)
         k = self.body.scale                                     # a taller robot is wider, heavier and reaches higher
         base = spec.worldbody.add_body(name="pioneer", pos=[x, y, 0], quat=quat([0, 0, 1], yaw), gravcomp=1)
@@ -300,7 +300,7 @@ HELP = ("Walk\nTurn\nStep sideways\nLook around\nStart over", "W S or up down\nA
 
 
 class Keys:
-    """Which way the held keys push. Without key-hold (not a Mac, or macOS won't tell), each key release is one short step."""
+    """Which way the held keys push. Without key-hold (not Mac or Windows, or macOS won't tell), each key release is one short step."""
     def __init__(self, held):
         self.held, self.works, self.until, self.nudge = held, False, 0.0, np.zeros(3)
 
@@ -323,7 +323,8 @@ def free_letters():
     import ctypes
     try:
         folder = Path(mujoco.__file__).parent
-        lib = ctypes.CDLL(str(next(f for f in sorted(folder.rglob("libmujoco*")) if f.is_file() and f.suffix != ".a")))
+        found = sorted(folder.rglob("libmujoco*")) + [folder / "mujoco.dll"]      # the second is its name on Windows
+        lib = ctypes.CDLL(str(next(f for f in found if f.is_file() and f.suffix != ".a")))
         for name, n in (("mjVISSTRING", int(mujoco.mjtVisFlag.mjNVISFLAG)), ("mjRNDSTRING", int(mujoco.mjtRndFlag.mjNRNDFLAG))):
             table = (ctypes.c_char_p * 3 * n).in_dll(lib, name)      # name, on by default, shortcut
             if any(len(row[2] or b"") > 1 or row[1] not in (b"0", b"1") for row in table):
@@ -459,7 +460,7 @@ def film(g, path, seconds, fps=30, go=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("scene_dir"); ap.add_argument("--robot", type=Path, default=ROBOT)
-    ap.add_argument("--force", type=float, default=450.0, help="hardest it can push (N)")
+    ap.add_argument("--force", type=float, default=150.0, help="hardest it can push (N)")
     ap.add_argument("--at", nargs=3, type=float, metavar=("X", "Y", "YAW"), help="start here (metres, degrees)")
     ap.add_argument("--go", nargs=3, type=float, metavar=("X", "Y", "Z"), help="with --film: walk to this point")
     ap.add_argument("--orders", action="store_true", help="take places to go to from stdin")

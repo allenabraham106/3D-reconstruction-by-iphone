@@ -9,6 +9,32 @@ phone video ──► run.py ──► build_snapped_scene.py ──► view / c
                 out/<scan>/robot/        out/<scan>/mujoco/<scene>/
 ```
 
+## Video to room with agent-built furniture
+
+Install first, from the repo root (video input also needs `ffmpeg` on PATH):
+
+```bash
+pip install -r requirements.txt -r sim/mujoco/requirements.txt
+pip install ultralytics open3d      # finding the objects and briefing the agent; ultralytics is AGPL-3.0
+```
+
+Then:
+
+```bash
+python make_room.py <video or out/<scan>>          # reconstruct, find objects, walls and wall textures, brief the agent
+#   then point a coding agent at out/<scan>/room_furniture/START_HERE.md
+python make_room.py out/<scan> --finish            # its models into the room, with matching collision, nothing overlapping
+python make_room.py out/<scan> --open              # walk Pioneer around in it
+```
+
+The agent step needs any coding agent that can read files, run commands and look at images; its instructions are in
+[agent/FURNITURE_AGENT.md](agent/FURNITURE_AGENT.md). Subagents are optional. No API key or model is built in.
+It runs code the agent writes on your computer, and sends frames of your video to the agent's model.
+
+`--finish` also takes apart anything that starts out overlapping (scan collision that cuts into a model is removed, a model
+standing in a wall or in another model is moved sideways). Pieces start asleep, so an overlap would otherwise stay hidden
+until Pioneer touched them and then throw them apart. It warns about anything that still moves by itself.
+
 ## 1. Reconstruct the room
 
 ```bash
@@ -68,6 +94,9 @@ touches it. The log says which ones would tip over once touched (leaning pillows
 
 In the model, `<name>` is the body, `<name>_free` its joint, `<name>_visual` the mesh and `<name>_col_*` the collision pieces.
 
+For scans from video it also squares the wall outline to the room's main direction, and then paints flat walls and floor
+with textures from the photos (`paint_walls.py`; `--no-paint` keeps the raw scan). This changes looks only, not collision.
+
 ## 3. Check and view
 
 ```bash
@@ -85,7 +114,7 @@ python   $S/play.py $O/scene_objects --film push.mp4     # no window: a clip of 
 ```
 
 Pioneer Studio's **Physics** button runs all of this (`robot_link/physics.py`). Pioneer is the phone app's model on a 60 kg body
-that slides with limited force (`--force`, 450 N), with friction 0.4 under the furniture. Bits of furniture the segmentation left in
+that slides with limited force (`--force`, 150 N), with each piece of furniture's own weight and friction (`materials.py`). Bits of furniture the segmentation left in
 the room are taken out of the collision when they sit inside an object's outline, or they would pin it in place.
 
 ### Send it somewhere
@@ -139,6 +168,7 @@ so the script adds 90 degrees to make yaw 0 face +x. It stays off the scan's obs
 | File | Role |
 |---|---|
 | `build_snapped_scene.py` | the scene builder |
+| `paint_walls.py` | wall and floor textures from the video |
 | `segment_objects.py` | finds the separate objects in a scan, for `--objects` |
 | `scene_utils.py` | helpers for it: mesh cleanup and decimation, the flat-colour-per-face OBJ writer, the occupancy-map reader |
 | `scene_info.py` | a scene's centre, size and an inside-the-room test (from `footprint.npz`) |
